@@ -22,8 +22,8 @@ from .atlas_income import (
 from .auth_session import clear_refresh_token, load_refresh_token, store_refresh_token
 from .minigame_model import (
     ACTIVE_GAMES,
-    SPECIAL_GAMES,
     GameRecord,
+    GOLF_V_LAST_REGULAR_DATE,
     TARGET_POSITIONS,
     NORMAL_EVENT_WEEKDAYS,
     expected_regular_game,
@@ -44,7 +44,70 @@ AMBER = "#C77B14"
 RED = "#A83B3B"
 BORDER = "#DCE5E2"
 APP_NAME = "Atlas Earth Calc"
-PREDICTION_GAMES = ACTIVE_GAMES - {"Golf"}
+REGULAR_GAMES_BEFORE_GOLF_SWITCH = ("Bowling", "Fishing", "Golf (V)", "Racer", "Warship")
+REGULAR_GAMES_AFTER_GOLF_SWITCH = ("Bowling", "Fishing", "Golf", "Racer", "Warship")
+SATURDAY_GLOBAL_GAMES = ("Bowling", "Fishing(V)", "Golf (V)", "Racer(V)", "Warship")
+
+
+def _games_for_event_format(event_format: str, event_date: date) -> tuple[str, ...]:
+    if event_format == "saturday_global":
+        return SATURDAY_GLOBAL_GAMES
+    if event_format == "regular_tournament":
+        if event_date <= GOLF_V_LAST_REGULAR_DATE:
+            return REGULAR_GAMES_BEFORE_GOLF_SWITCH
+        return REGULAR_GAMES_AFTER_GOLF_SWITCH
+    return ()
+
+
+def _prediction_games_for_date(event_date: date) -> tuple[str, ...]:
+    return tuple(
+        game
+        for game in _games_for_event_format("regular_tournament", event_date)
+        if game in ACTIVE_GAMES
+    )
+
+
+def _has_earlier_prediction_data(
+    records: list[GameRecord], game: str, event_date: date
+) -> bool:
+    return any(
+        record.game == game
+        and record.event_date < event_date
+        and not record.archived
+        and record.event_format not in {"legacy", "saturday_global"}
+        and record.duration_minutes == 720
+        and 4 <= record.position <= 1500
+        for record in records
+    )
+
+
+def _prediction_date_warning(
+    records: list[GameRecord], game: str, event_date: date
+) -> str:
+    try:
+        expected_game = expected_regular_game(event_date)
+    except ValueError as exc:
+        return str(exc)
+    if game != expected_game:
+        return f"Esta fecha corresponde a {expected_game}, no a {game}."
+    if game == "Golf" and not _has_earlier_prediction_data(records, game, event_date):
+        return (
+            "Aún no hay un evento anterior del Golf nuevo con resultados. "
+            "Tras cargar el primer evento, podrás predecir los siguientes."
+        )
+    return ""
+
+
+def _set_event_game_options(
+    field: ft.Dropdown,
+    event_format: str,
+    event_date: date,
+    preferred_game: str | None = None,
+) -> None:
+    games = _games_for_event_format(event_format, event_date)
+    field.options = [ft.DropdownOption(key=game, text=game) for game in games]
+    if field.value not in games:
+        field.value = preferred_game if preferred_game in games else (games[0] if games else None)
 PRIZE_TIERS = ((4, 25), (26, 50), (51, 100), (101, 500), (501, 1500))
 
 
@@ -180,6 +243,8 @@ def _build_admin_event_payload_v2(
         return _build_admin_event_payload(game, event_date, total_coins, top_awards, tier_values)
     if event_format != "saturday_global" or event_date.weekday() != 5:
         raise ValueError("El torneo mundial debe estar asociado a un sábado.")
+    if game not in SATURDAY_GLOBAL_GAMES:
+        raise ValueError("El torneo mundial solo admite Bowling, Fishing (V), Golf (V), Racer (V) y Warship.")
     start_text = event_start_local.strip()
     try:
         start = datetime.strptime(start_text, "%Y-%m-%d %H:%M")
@@ -292,8 +357,8 @@ def _next_event_date(today: date | None = None) -> date:
         candidate = start + timedelta(days=offset)
         if candidate.weekday() in NORMAL_EVENT_WEEKDAYS:
             try:
-                if expected_regular_game(candidate) in PREDICTION_GAMES:
-                    return candidate
+                expected_regular_game(candidate)
+                return candidate
             except ValueError:
                 continue
     raise RuntimeError("No event date found in the next two weeks")
@@ -494,7 +559,10 @@ def main(page: ft.Page) -> None:
     game_field = ft.Dropdown(
         label="Minijuego",
         value=expected_regular_game(prediction_event_date),
-        options=[ft.DropdownOption(key=game, text=game) for game in sorted(PREDICTION_GAMES)],
+        options=[
+            ft.DropdownOption(key=game, text=game)
+            for game in _prediction_games_for_date(prediction_event_date)
+        ],
         expand=True,
     )
     date_field = ft.Button(
@@ -511,7 +579,10 @@ def main(page: ft.Page) -> None:
     result_game_field = ft.Dropdown(
         label="Minijuego",
         value=expected_regular_game(result_event_date),
-        options=[ft.DropdownOption(key=game, text=game) for game in sorted(SPECIAL_GAMES)],
+        options=[
+            ft.DropdownOption(key=game, text=game)
+            for game in _games_for_event_format("regular_tournament", result_event_date)
+        ],
         expand=True,
     )
     result_format_field = ft.Dropdown(
@@ -576,7 +647,18 @@ def main(page: ft.Page) -> None:
     send_support_ticket_button = ft.Button(
         "Enviar reporte", icon=ft.Icons.SEND, disabled=True
     )
-    prediction_date_feedback = ft.Text(size=12, color=RED)
+    initial_prediction_warning = _prediction_date_warning(
+        records, game_field.value or "", prediction_event_date
+    )
+    prediction_date_feedback = ft.Text(
+        initial_prediction_warning,
+        size=12,
+        color=(
+            AMBER
+            if initial_prediction_warning.startswith("Aún no hay un evento anterior")
+            else RED if initial_prediction_warning else MUTED
+        ),
+    )
     result_date_feedback = ft.Text(size=12, color=RED)
     result_history = ft.Column(spacing=6)
     history_page_label = ft.Text("Página 1", size=12, color=MUTED)
@@ -646,7 +728,10 @@ def main(page: ft.Page) -> None:
     )
     admin_game_field = ft.Dropdown(
         label="Minijuego", value=expected_regular_game(admin_event_date),
-        options=[ft.DropdownOption(key=game, text=game) for game in sorted(SPECIAL_GAMES)],
+        options=[
+            ft.DropdownOption(key=game, text=game)
+            for game in _games_for_event_format("regular_tournament", admin_event_date)
+        ],
         expand=True,
     )
     admin_event_start_field = ft.TextField(
@@ -720,9 +805,27 @@ def main(page: ft.Page) -> None:
             feedback.value = str(exc)
             page.update()
             return
-        if not for_result and expected_game == "Golf":
-            feedback.value = "El Golf nuevo todavía no tiene datos para generar predicciones."
-            feedback.color = RED
+        if for_result:
+            _set_event_game_options(
+                result_game_field,
+                result_format_field.value or "regular_tournament",
+                selected,
+                expected_game if result_format_field.value == "regular_tournament" else None,
+            )
+        else:
+            _set_event_game_options(
+                game_field, "regular_tournament", selected, expected_game
+            )
+        game = selected_game_field.value or "Racer"
+        if for_result and result_format_field.value == "saturday_global":
+            expected_game = game
+        if not for_result:
+            feedback.value = _prediction_date_warning(records, game, selected)
+            feedback.color = (
+                AMBER
+                if feedback.value.startswith("Aún no hay un evento anterior")
+                else RED if feedback.value else MUTED
+            )
         else:
             feedback.value = (
                 "" if game == expected_game
@@ -745,14 +848,22 @@ def main(page: ft.Page) -> None:
             if for_result and result_format_field.value == "saturday_global":
                 if event_date.weekday() != 5:
                     raise ValueError("El torneo mundial debe estar asociado a un sábado.")
-                if game not in SPECIAL_GAMES:
+                if game not in SATURDAY_GLOBAL_GAMES:
                     raise ValueError("Elige un juego válido para el torneo especial.")
                 feedback.value = "El horario debe estar registrado por Admin para poder guardar el resultado."
                 feedback.color = AMBER
                 page.update()
                 return
-            if not for_result and expected_regular_game(event_date) == "Golf":
-                raise ValueError("El Golf nuevo todavía no tiene datos para generar predicciones.")
+            if not for_result:
+                warning = _prediction_date_warning(records, game, event_date)
+                feedback.value = warning
+                feedback.color = (
+                    AMBER
+                    if warning.startswith("Aún no hay un evento anterior")
+                    else RED if warning else MUTED
+                )
+                page.update()
+                return
             infer_event_duration_minutes(event_date, game)
             feedback.value = ""
             feedback.color = MUTED
@@ -771,6 +882,18 @@ def main(page: ft.Page) -> None:
         result_phase_field.visible = regular
         if not regular:
             result_phase_field.value = None
+        preferred_game = None
+        if regular:
+            try:
+                preferred_game = expected_regular_game(result_event_date)
+            except ValueError:
+                pass
+        _set_event_game_options(
+            result_game_field,
+            result_format_field.value or "regular_tournament",
+            result_event_date,
+            preferred_game,
+        )
         validate_selected_game(e, for_result=True)
 
     result_format_field.on_change = result_format_changed
@@ -793,7 +916,18 @@ def main(page: ft.Page) -> None:
             admin_event_date = selected
             admin_event_date_button.content = selected.strftime("%d/%m/%Y")
             if admin_format_field.value == "regular_tournament":
-                admin_game_field.value = expected_regular_game(selected)
+                expected_game = expected_regular_game(selected)
+                _set_event_game_options(
+                    admin_game_field,
+                    admin_format_field.value,
+                    selected,
+                    expected_game,
+                )
+                admin_game_field.value = expected_game
+            else:
+                _set_event_game_options(
+                    admin_game_field, admin_format_field.value or "", selected
+                )
             await load_admin_event_data()
         page.update()
 
@@ -803,9 +937,11 @@ def main(page: ft.Page) -> None:
         game = admin_game_field.value or "Racer"
         try:
             if admin_format_field.value == "saturday_global":
-                if admin_event_date.weekday() != 5 or game not in SPECIAL_GAMES:
+                if admin_event_date.weekday() != 5 or game not in SATURDAY_GLOBAL_GAMES:
                     raise ValueError("El torneo mundial requiere un juego y fecha de sábado válidos.")
             else:
+                if game not in _games_for_event_format("regular_tournament", admin_event_date):
+                    raise ValueError("Ese minijuego no está disponible en torneos regulares para esta fecha.")
                 expected_game = expected_regular_game(admin_event_date)
         except ValueError as exc:
             admin_feedback.value = str(exc)
@@ -825,7 +961,9 @@ def main(page: ft.Page) -> None:
     async def admin_format_changed(e: ft.Event[ft.Dropdown]) -> None:
         admin_event_start_field.visible = admin_format_field.value == "saturday_global"
         if admin_format_field.value == "saturday_global":
-            admin_game_field.value = "Racer"
+            _set_event_game_options(
+                admin_game_field, "saturday_global", admin_event_date, "Bowling"
+            )
             if admin_event_date.weekday() != 5:
                 admin_feedback.value = "Elige la fecha de sábado del torneo mundial."
                 admin_feedback.color = AMBER
@@ -835,6 +973,9 @@ def main(page: ft.Page) -> None:
         else:
             try:
                 expected_game = expected_regular_game(admin_event_date)
+                _set_event_game_options(
+                    admin_game_field, "regular_tournament", admin_event_date, expected_game
+                )
                 admin_game_field.value = expected_game
                 admin_feedback.value = ""
                 admin_feedback.color = MUTED
@@ -953,6 +1094,15 @@ def main(page: ft.Page) -> None:
             admin_feedback.value = f"No se pudo comprobar el rol de administrador: {exc}"
         admin_nav_button.visible = session["is_admin"] == "true"
         await refresh_training_records()
+        prediction_warning = _prediction_date_warning(
+            records, game_field.value or "", prediction_event_date
+        )
+        prediction_date_feedback.value = prediction_warning
+        prediction_date_feedback.color = (
+            AMBER
+            if prediction_warning.startswith("Aún no hay un evento anterior")
+            else RED if prediction_warning else MUTED
+        )
 
         profile = await asyncio.to_thread(supabase.get_profile, user_id, access_token)
         metadata = user.get("user_metadata") or {}
@@ -1265,6 +1415,8 @@ def main(page: ft.Page) -> None:
             else:
                 if event_date.weekday() != 5:
                     raise ValueError("Los torneos mundiales se agrupan por sábado.")
+                if game not in SATURDAY_GLOBAL_GAMES:
+                    raise ValueError("Ese minijuego no está disponible en torneos mundiales.")
                 scheduled = await asyncio.to_thread(
                     supabase.get_event_schedule,
                     game,
@@ -1563,8 +1715,6 @@ def main(page: ft.Page) -> None:
             page.update()
             return
         try:
-            if expected_regular_game(prediction_event_date) == "Golf":
-                raise ValueError("El Golf nuevo todavía no tiene datos para generar predicciones.")
             prediction = predict_event(
                 records,
                 game_field.value or "Racer",
@@ -1636,7 +1786,16 @@ def main(page: ft.Page) -> None:
                     )
                 )
         except (ValueError, KeyError) as exc:
-            game_feedback.controls.append(ft.Text(str(exc), color=RED))
+            message = str(exc)
+            if game_field.value == "Golf" and (
+                "no earlier active history" in message
+                or "no usable rank observations" in message
+            ):
+                message = (
+                    "Aún no hay suficientes datos del Golf nuevo para esta predicción. "
+                    "Se necesita un evento anterior cargado con observaciones de victorias."
+                )
+            game_feedback.controls.append(ft.Text(message, color=AMBER if game_field.value == "Golf" else RED))
         page.update()
 
     income_view = ft.Column(

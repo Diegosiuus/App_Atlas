@@ -195,6 +195,32 @@ class MinigameModelTests(unittest.TestCase):
         self.assertEqual(prediction["duration_minutes"], 720)
         self.assertNotIn("time", prediction["thresholds"][25])
 
+    def test_new_golf_can_be_predicted_after_first_event_has_observations(self):
+        first_golf_date = date(2026, 12, 13)
+        next_golf_date = _regular_date_for_game(
+            "Golf", first_golf_date + timedelta(days=1)
+        )
+        records = [
+            GameRecord(
+                game="Golf",
+                event_date=first_golf_date,
+                position=position,
+                victories=200 - index * 20,
+                total_coins=250_000,
+                coins_earned=0,
+                played_minutes=None,
+                duration_minutes=720,
+                player=None,
+            )
+            for index, position in enumerate(TARGET_POSITIONS)
+        ]
+
+        prediction = predict_event(records, "Golf", next_golf_date)
+
+        self.assertEqual(prediction["pool"]["sample_events"], 1)
+        self.assertEqual(prediction["duration_minutes"], 720)
+        self.assertIn(25, prediction["thresholds"])
+
     def test_backtest_1500_matches_its_historical_median_baseline(self):
         result = backtest_by_event(make_records(), min_prior_events=1)
         self.assertEqual(

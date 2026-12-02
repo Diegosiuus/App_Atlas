@@ -11,11 +11,15 @@ from atlas_planner.app import (
     _admin_import_rows,
     _build_admin_event_payload,
     _build_admin_observation_payload,
+    _build_admin_event_payload_v2,
     _build_player_position_payload,
     _approved_game_sessions,
     _build_support_ticket_payload,
     _picker_selected_date,
-    PREDICTION_GAMES,
+    _games_for_event_format,
+    _prediction_games_for_date,
+    _prediction_date_warning,
+    _next_event_date,
     _build_profile_payload,
     _load_local_records,
     _local_registry_path,
@@ -25,9 +29,31 @@ from atlas_planner.supabase_api import SupabaseConfig
 
 
 class AdminImportTests(unittest.TestCase):
-    def test_prediction_game_options_exclude_new_golf_but_keep_golf_vintage(self):
-        self.assertNotIn("Golf", PREDICTION_GAMES)
-        self.assertIn("Golf (V)", PREDICTION_GAMES)
+    def test_prediction_game_options_switch_from_golf_vintage_to_new_golf_by_date(self):
+        before_switch = _prediction_games_for_date(date(2026, 12, 3))
+        after_switch = _prediction_games_for_date(date(2026, 12, 13))
+
+        self.assertIn("Golf (V)", before_switch)
+        self.assertNotIn("Golf", before_switch)
+        self.assertIn("Golf", after_switch)
+        self.assertNotIn("Golf (V)", after_switch)
+
+    def test_new_golf_prediction_waits_for_an_earlier_event_with_observations(self):
+        warning = _prediction_date_warning([], "Golf", date(2026, 12, 13))
+
+        self.assertIn("evento anterior del Golf nuevo", warning)
+
+    def test_next_prediction_date_can_be_new_golf_event(self):
+        self.assertEqual(_next_event_date(date(2026, 12, 13)), date(2026, 12, 13))
+
+    def test_event_game_options_follow_tournament_format_and_golf_transition(self):
+        regular_before_switch = _games_for_event_format("regular_tournament", date(2026, 12, 3))
+        regular_after_switch = _games_for_event_format("regular_tournament", date(2026, 12, 6))
+        saturday = _games_for_event_format("saturday_global", date(2026, 12, 5))
+
+        self.assertEqual(set(regular_before_switch), {"Bowling", "Fishing", "Golf (V)", "Racer", "Warship"})
+        self.assertEqual(set(regular_after_switch), {"Bowling", "Fishing", "Golf", "Racer", "Warship"})
+        self.assertEqual(set(saturday), {"Bowling", "Fishing(V)", "Golf (V)", "Racer(V)", "Warship"})
 
     def test_picker_corrects_utc_timestamp_to_madrid_winter_date(self):
         selected = _picker_selected_date("2026-10-25T23:00:00Z", date(2026, 10, 25))
@@ -63,6 +89,12 @@ class AdminImportTests(unittest.TestCase):
         self.assertEqual(len(payload["tiers"]), 8)
         self.assertEqual(payload["tiers"][0], {"position_min": 1, "position_max": 1, "coins_awarded": 20})
         self.assertEqual(payload["tiers"][3]["coins_awarded"], 100)
+
+    def test_admin_event_payload_rejects_regular_game_in_saturday_tournament(self):
+        with self.assertRaisesRegex(ValueError, "solo admite"):
+            _build_admin_event_payload_v2(
+                "Fishing", date(2026, 12, 5), "saturday_global", "", {}, {}, "2026-12-05 09:30"
+            )
 
     def test_admin_event_requires_each_individual_top_award(self):
         with self.assertRaisesRegex(ValueError, "puesto 2"):
