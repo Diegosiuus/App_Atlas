@@ -24,8 +24,13 @@ from atlas_planner.supabase_api import SupabaseConfig
 
 
 class AdminImportTests(unittest.TestCase):
-    def test_picker_prefers_selected_iso_date_from_event_over_stale_control_value(self):
-        selected = _picker_selected_date("2026-10-26", date(2026, 10, 25))
+    def test_picker_prefers_control_calendar_date_over_utc_event_date(self):
+        selected = _picker_selected_date(date(2026, 10, 26), "2026-10-25T23:00:00Z")
+
+        self.assertEqual(selected, date(2026, 10, 26))
+
+    def test_picker_uses_event_date_only_when_control_value_is_missing(self):
+        selected = _picker_selected_date(None, "2026-10-26")
 
         self.assertEqual(selected, date(2026, 10, 26))
 

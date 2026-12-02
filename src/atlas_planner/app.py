@@ -66,8 +66,11 @@ def _money(value: float | int) -> str:
     return f"${value:,.2f}"
 
 
-def _picker_selected_date(event_value: object, control_value: object) -> date | None:
-    for value in (event_value, control_value):
+def _picker_selected_date(control_value: object, event_value: object = None) -> date | None:
+    # Flet's DatePicker updates control.value before calling on_change. Prefer
+    # it over event.data, which may be serialized as a UTC timestamp and can
+    # therefore carry the previous calendar date in Europe/Madrid.
+    for value in (control_value, event_value):
         if isinstance(value, datetime):
             return value.date()
         if isinstance(value, date):
@@ -675,7 +678,7 @@ def main(page: ft.Page) -> None:
 
     def update_selected_date(e: ft.Event[ft.DatePicker], *, for_result: bool) -> None:
         nonlocal prediction_event_date, result_event_date
-        selected = _picker_selected_date(e.data, e.control.value)
+        selected = _picker_selected_date(e.control.value, e.data)
         if selected is None:
             return
         selected_game_field = result_game_field if for_result else game_field
@@ -744,7 +747,7 @@ def main(page: ft.Page) -> None:
 
     async def update_admin_event_date(e: ft.Event[ft.DatePicker]) -> None:
         nonlocal admin_event_date
-        selected = _picker_selected_date(e.data, e.control.value)
+        selected = _picker_selected_date(e.control.value, e.data)
         if selected is None:
             return
         try:
