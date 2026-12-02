@@ -20,7 +20,8 @@ except ImportError:  # python-dotenv is unavailable in the Pyodide browser runti
 
 PROFILE_COLUMNS = (
     "user_id,username,common_parcels,rare_parcels,epic_parcels,legendary_parcels,"
-    "badge_count,normal_boost_hours_per_day,srb_boost_hours_per_month,ranking_opt_in"
+    "badge_count,normal_boost_hours_per_day,srb_boost_hours_per_month,"
+    "ranking_opt_in,ranking_show_username"
 )
 class SupabaseError(RuntimeError):
     """A user-safe error returned by Supabase or the network layer."""
@@ -310,11 +311,16 @@ class SupabaseConfig:
             raise SupabaseError("Supabase devolvió un resumen de AB inesperado.")
         return result
 
-    def set_ranking_consent(self, enabled: bool, access_token: str) -> None:
+    def set_ranking_consent(
+        self, enabled: bool, show_username: bool, access_token: str
+    ) -> None:
         self._request(
-            "/rest/v1/rpc/set_my_ranking_consent",
+            "/rest/v1/rpc/set_my_ranking_preferences",
             method="POST",
-            payload={"p_enabled": enabled},
+            payload={
+                "p_enabled": enabled,
+                "p_show_username": enabled and show_username,
+            },
             access_token=access_token,
         )
 

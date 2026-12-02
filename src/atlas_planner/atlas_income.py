@@ -420,3 +420,163 @@ def optimize_purchase_plan(
         ),
         "rarity_assumption": dict(probabilities),
     }
+
+
+def recommend_savings_targets(
+    parcel_counts: Mapping[str, int],
+    badge_count: int,
+    available_ab: int,
+    period_days: float,
+    normal_boost_hours_per_day: float,
+    srb_boost_hours_per_month: float,
+    probabilities: Mapping[str, float] = RARITY_PROBABILITIES,
+) -> dict[str, object]:
+    """Compare savings goals for parcel boost and badge bonus milestones.
+
+    Targets are ranked by estimated recurring gross income increase per AB.
+    This is a goal comparison, separate from ``optimize_purchase_plan``, which
+    chooses the best combination affordable with the current balance.
+    """
+    counts = _validate_parcels(parcel_counts)
+    if not isinstance(badge_count, int) or badge_count < 0:
+        raise ValueError("badge_count must be a non-negative integer")
+    if not isinstance(available_ab, int) or available_ab < 0:
+        raise ValueError("available_ab must be a non-negative integer")
+
+    current_total = sum(counts.values())
+    current_rate = _parcel_rent_per_second(counts)
+    average_rate = average_parcel_rent_per_second(probabilities)
+    before = _income_from_rate(
+        current_rate, current_total, badge_count, period_days,
+        normal_boost_hours_per_day, srb_boost_hours_per_month,
+    )
+    goals: list[dict[str, object]] = []
+    parcel_goal_total: int | None = None
+
+    def add_goal(
+        name: str,
+        additional_parcels: int,
+        additional_badges: int,
+        explanation: str,
+    ) -> None:
+        cost = additional_parcels * 100 + additional_badges * 200
+        if cost <= 0:
+            return
+        after = _income_from_rate(
+            current_rate + additional_parcels * average_rate,
+            current_total + additional_parcels,
+            badge_count + additional_badges,
+            period_days,
+            normal_boost_hours_per_day,
+            srb_boost_hours_per_month,
+        )
+        delta = float(after["gross_usd"]) - float(before["gross_usd"])
+        if delta <= 0:
+            return
+        goals.append({
+            "name": name,
+            "additional_parcels": additional_parcels,
+            "additional_badges": additional_badges,
+            "cost_ab": cost,
+            "ab_to_save": max(0, cost - available_ab),
+            "monthly_income_after": float(after["gross_usd"]),
+            "monthly_income_delta": delta,
+            "income_delta_per_1000_ab": delta / cost * 1000,
+            "explanation": explanation,
+        })
+
+    parcel_advice = None
+    if current_total > 0:
+        parcel_advice = recommend_purchase_strategy(
+            counts, badge_count, period_days, normal_boost_hours_per_day,
+            srb_boost_hours_per_month, probabilities,
+        )
+        tier_upper = parcel_advice.get("tier_upper")
+        if isinstance(tier_upper, int) and tier_upper > current_total:
+            add_goal(
+                f"Completar el tramo actual · {tier_upper} parcelas",
+                tier_upper - current_total,
+                0,
+                "Alcanza el límite superior del tramo antes del siguiente descenso de boost.",
+            )
+        break_even_total = parcel_advice.get("break_even_total")
+        if isinstance(break_even_total, int) and break_even_total > current_total:
+            parcel_goal_total = break_even_total
+            add_goal(
+                f"Plan de parcelas · {break_even_total} en total",
+                break_even_total - current_total,
+                0,
+                "Completa el tramo actual y espera hasta compensar el siguiente descenso de boost.",
+            )
+        elif isinstance(tier_upper, int) and tier_upper > current_total:
+            parcel_goal_total = tier_upper
+    elif current_total == 0:
+        parcel_goal_total = 70
+        add_goal(
+            "Alcanzar 70 parcelas · completar el primer tramo",
+            70,
+            0,
+            "Objetivo inicial para completar el tramo de boost x20.",
+        )
+
+    current_badge_bonus = badge_bonus_percent(badge_count)
+    next_badge_tier = next(
+        (
+            minimum
+            for minimum, bonus in BADGE_BONUS_TIERS
+            if minimum > badge_count and bonus > current_badge_bonus
+        ),
+        None,
+    )
+    if next_badge_tier is not None:
+        badges_needed = next_badge_tier - badge_count
+        badge_goal_cost = badges_needed * 200
+        add_goal(
+            f"Alcanzar {next_badge_tier} insignias",
+            0,
+            badges_needed,
+            f"Desbloquea el siguiente bonus de insignias; requiere {badges_needed} insignias más.",
+        )
+        parcel_equivalent = badge_goal_cost // 100
+        add_goal(
+            f"Comparar con {parcel_equivalent} parcelas · mismo coste",
+            parcel_equivalent,
+            0,
+            "Alternativa de parcelas con el mismo coste total que alcanzar el siguiente bonus.",
+        )
+        if parcel_goal_total is not None and parcel_goal_total > current_total:
+            add_goal(
+                f"Combinar plan de parcelas e insignias hasta {parcel_goal_total} parcelas y {next_badge_tier} insignias",
+                parcel_goal_total - current_total,
+                badges_needed,
+                "Combina los dos siguientes hitos y compara la mejora conjunta por AB.",
+            )
+
+    # Once all boost and badge milestones are exhausted, the next parcel is a
+    # simple actionable target; parcels continue to add rent in the x2 tier.
+    if not goals and current_total > 0:
+        add_goal(
+            "Añadir una parcela",
+            1,
+            0,
+            "No quedan más hitos de boost o insignias; cada parcela nueva añade renta.",
+        )
+
+    goals.sort(
+        key=lambda goal: (
+            -float(goal["income_delta_per_1000_ab"]),
+            int(goal["cost_ab"]),
+            str(goal["name"]),
+        )
+    )
+    return {
+        "recommended": goals[0] if goals else None,
+        "alternatives": goals[1:4],
+        "goals": goals,
+        "current_total": current_total,
+        "current_badge_bonus_percent": current_badge_bonus,
+        "next_badge_tier": next_badge_tier,
+        "no_more_badge_tiers": next_badge_tier is None,
+        "no_future_parcel_boost_drop": current_total >= 401,
+        "rarity_assumption": dict(probabilities),
+    }

@@ -16,7 +16,7 @@ from .atlas_income import (
     RARITIES,
     calculate_income,
     optimize_purchase_plan,
-    recommend_purchase_strategy,
+    recommend_savings_targets,
     simulate_purchase,
 )
 from .auth_session import clear_refresh_token, load_refresh_token, store_refresh_token
@@ -561,7 +561,7 @@ def main(page: ft.Page) -> None:
     normal_hours_field = _number_field("Boost normal (h/día)", "22")
     srb_hours_field = _number_field("SRB activo (h/mes)")
     purchase_field = _number_field("Parcelas adicionales")
-    budget_field = _number_field("AB disponibles para invertir ahora")
+    budget_field = _number_field("AB disponibles para invertir ahora", "")
     income_feedback = ft.Column(spacing=10)
 
     prediction_event_date = _next_event_date()
@@ -702,8 +702,13 @@ def main(page: ft.Page) -> None:
     sign_out_button = ft.Button("Cerrar sesión", icon=ft.Icons.LOGOUT, disabled=True)
     account_identity = ft.Text(size=13, color=MUTED)
     ranking_consent = ft.Checkbox(
-        label="Quiero participar y compartir mi nickname, parcelas totales y AB netos del mes.",
+        label="Quiero participar en el ranking y compartir parcelas y AB netos del mes.",
         value=False,
+    )
+    ranking_show_username = ft.Checkbox(
+        label="Mostrar mi nickname en el ranking (si no, apareceré como Anónimo).",
+        value=False,
+        disabled=True,
     )
     ranking_consent_feedback = ft.Text(size=12, color=MUTED)
     save_ranking_consent_button = ft.Button(
@@ -1048,6 +1053,10 @@ def main(page: ft.Page) -> None:
         normal_hours_field.value = str(profile["normal_boost_hours_per_day"])
         srb_hours_field.value = str(profile["srb_boost_hours_per_month"])
         ranking_consent.value = bool(profile.get("ranking_opt_in", False))
+        ranking_show_username.value = (
+            ranking_consent.value and bool(profile.get("ranking_show_username", False))
+        )
+        ranking_show_username.disabled = not ranking_consent.value
 
     async def refresh_training_records() -> bool:
         try:
@@ -1519,6 +1528,7 @@ def main(page: ft.Page) -> None:
             normal_hours = _parse_number(normal_hours_field.value or "0", "Boost normal")
             srb_hours = _parse_number(srb_hours_field.value or "0", "SRB activo")
             additions = _parse_number(purchase_field.value or "0", "Parcelas adicionales", integer=True)
+            budget_supplied = bool((budget_field.value or "").strip())
             budget = _parse_number(budget_field.value or "0", "AB disponibles", integer=True)
             if budget > 100_000:
                 raise ValueError("El presupuesto máximo para esta estimación es 100.000 AB.")
@@ -1626,36 +1636,7 @@ def main(page: ft.Page) -> None:
                     )
                 )
 
-            if sum(parcel_counts.values()) > 0:
-                advice = recommend_purchase_strategy(
-                    parcel_counts,
-                    int(badges),
-                    AVERAGE_DAYS_PER_MONTH,
-                    float(normal_hours),
-                    float(srb_hours),
-                )
-                if advice["status"] == "estimate":
-                    message = (
-                        f"Compra hasta {advice['tier_upper']} para completar el tramo; "
-                        f"luego espera aproximadamente {advice['wait_after_tier_upper']} parcelas "
-                        f"más para alcanzar {advice['break_even_total']} antes del siguiente salto."
-                    )
-                else:
-                    message = str(advice["message"])
-                income_feedback.controls.append(
-                    _panel(
-                        ft.Column(
-                            controls=[
-                                _section_heading("Estrategia por tramos"),
-                                ft.Text(message, color=INK),
-                                ft.Text(str(advice.get("message", "")), size=12, color=MUTED),
-                            ],
-                            spacing=8,
-                        )
-                    )
-                )
-
-            if budget > 0:
+            if budget_supplied:
                 plan = optimize_purchase_plan(
                     parcel_counts,
                     int(badges),
@@ -1680,6 +1661,14 @@ def main(page: ft.Page) -> None:
                     float(normal_hours),
                     0,
                 )
+                targets = recommend_savings_targets(
+                    parcel_counts,
+                    int(badges),
+                    int(budget),
+                    AVERAGE_DAYS_PER_MONTH,
+                    float(normal_hours),
+                    float(srb_hours),
+                )
                 purchases = []
                 if plan["additional_parcels"]:
                     purchases.append(f"{plan['additional_parcels']} parcelas")
@@ -1688,30 +1677,70 @@ def main(page: ft.Page) -> None:
                 purchase_label = " + ".join(purchases) if purchases else "guardar los AB"
                 after = plan["after"]
                 before = plan["before"]
-                income_feedback.controls.append(
-                    _panel(
-                        ft.Column(
-                            controls=[
-                                _section_heading("Plan de compra con tu presupuesto"),
-                                ft.Text(f"Opción estimada: {purchase_label}.", color=INK),
-                                _metric_row("AB invertidos", f"{plan['cost_ab']} AB"),
-                                _metric_row("AB restantes", f"{plan['remaining_ab']} AB"),
-                                _metric_row("Ingreso bruto mensual actual", _money(before["gross_usd"])),
-                                _metric_row("Ingreso bruto mensual estimado", _money(after["gross_usd"])),
-                                _metric_row("Variación bruta mensual", f"+{_money(plan['delta_usd'])} ({plan['delta_percent']:.1f}%)"),
-                                _metric_row("Promedio diario bruto", _money(daily_plan["after"]["gross_usd"])),
-                                _metric_row("Ingreso actual en día normal bruto", _money(normal_day_plan["before"]["gross_usd"])),
-                                _metric_row("Ingreso estimado en día normal bruto", _money(normal_day_plan["after"]["gross_usd"])),
-                                _metric_row("Variación bruta en día normal", f"+{_money(normal_day_plan['delta_usd'])}"),
+                strategy_controls = [
+                    _section_heading("Estrategia de inversión"),
+                    ft.Text(f"Con tus {int(budget):,} AB disponibles ahora", weight=ft.FontWeight.BOLD, color=INK),
+                    ft.Text(f"Mejor opción estimada: {purchase_label}.", color=INK),
+                    _metric_row("AB invertidos", f"{plan['cost_ab']} AB"),
+                    _metric_row("AB restantes", f"{plan['remaining_ab']} AB"),
+                    _metric_row("Ingreso bruto mensual actual", _money(before["gross_usd"])),
+                    _metric_row("Ingreso bruto mensual estimado", _money(after["gross_usd"])),
+                    _metric_row("Variación bruta mensual", f"+{_money(plan['delta_usd'])} ({plan['delta_percent']:.1f}%)"),
+                    _metric_row("Promedio diario bruto", _money(daily_plan["after"]["gross_usd"])),
+                    _metric_row("Día normal bruto estimado", _money(normal_day_plan["after"]["gross_usd"])),
+                    _metric_row("Variación en día normal", f"+{_money(normal_day_plan['delta_usd'])}"),
+                    ft.Divider(),
+                    ft.Text("Mejor objetivo de ahorro", weight=ft.FontWeight.BOLD, color=INK),
+                ]
+                recommended = targets.get("recommended")
+                if recommended:
+                    goal_actions = []
+                    if recommended["additional_parcels"]:
+                        goal_actions.append(f"{recommended['additional_parcels']} parcelas")
+                    if recommended["additional_badges"]:
+                        goal_actions.append(f"{recommended['additional_badges']} insignias")
+                    strategy_controls.extend(
+                        [
+                            ft.Text(f"{recommended['name']}: " + " + ".join(goal_actions), color=INK),
+                            _metric_row("Coste del objetivo", f"{recommended['cost_ab']:,} AB"),
+                            _metric_row("AB que faltan para alcanzarlo", f"{recommended['ab_to_save']:,} AB"),
+                            _metric_row("Mejora mensual bruta estimada", f"+{_money(recommended['monthly_income_delta'])}"),
+                            _metric_row("Mejora mensual por cada 1.000 AB", _money(recommended["income_delta_per_1000_ab"])),
+                            ft.Text(str(recommended["explanation"]), size=12, color=MUTED),
+                        ]
+                    )
+                    alternatives = targets.get("alternatives") or []
+                    if alternatives:
+                        strategy_controls.append(ft.Text("Otras opciones comparadas", size=12, weight=ft.FontWeight.BOLD, color=INK))
+                        for alternative in alternatives:
+                            strategy_controls.append(
                                 ft.Text(
-                                    "Estimación de ingreso estable; usa rareza promedio para las parcelas nuevas. No estima el tiempo de ahorro.",
+                                    f"- {alternative['name']}: {alternative['cost_ab']:,} AB, "
+                                    f"faltan {alternative['ab_to_save']:,} AB, "
+                                    f"+{_money(alternative['monthly_income_delta'])}/mes "
+                                    f"({_money(alternative['income_delta_per_1000_ab'])} por 1.000 AB).",
                                     size=12,
                                     color=MUTED,
-                                ),
-                            ],
-                            spacing=8,
+                                )
+                            )
+                elif targets.get("no_more_badge_tiers") and targets.get("no_future_parcel_boost_drop"):
+                    strategy_controls.append(
+                        ft.Text(
+                            "Ya tienes el boost x2 y el bonus máximo de insignias. "
+                            "Las parcelas siguen aumentando el ingreso; no quedan más hitos de boost o insignias.",
+                            color=INK,
                         )
                     )
+                strategy_controls.append(
+                    ft.Text(
+                        "Los objetivos se ordenan por mejora mensual estimada por AB. "
+                        "Las parcelas nuevas usan rareza promedio; no se estima el tiempo de ahorro.",
+                        size=12,
+                        color=MUTED,
+                    )
+                )
+                income_feedback.controls.append(
+                    _panel(ft.Column(controls=strategy_controls, spacing=8))
                 )
         except ValueError as exc:
             income_feedback.controls.append(ft.Text(str(exc), color=RED))
@@ -1827,7 +1856,7 @@ def main(page: ft.Page) -> None:
             ),
             purchase_field,
             ft.Text(
-                "Indica los AB que quieres invertir ahora. Se comparan parcelas, insignias y combinaciones; este importe no se guarda.",
+                "Indica tu saldo actual: verás la mejor opción que puedes comprar y el próximo objetivo de ahorro entre parcelas, insignias y combinaciones. No se guarda.",
                 size=12,
                 color=MUTED,
             ),
@@ -1937,13 +1966,16 @@ def main(page: ft.Page) -> None:
             await asyncio.to_thread(
                 supabase.set_ranking_consent,
                 bool(ranking_consent.value),
+                bool(ranking_show_username.value),
                 session["access_token"],
             )
-            ranking_consent_feedback.value = (
-                "Has activado tu participación en el ranking."
-                if ranking_consent.value
-                else "Tu participación en el ranking está desactivada."
-            )
+            if not ranking_consent.value:
+                message = "Tu participación en el ranking está desactivada."
+            elif ranking_show_username.value:
+                message = "Participas en el ranking con tu nickname."
+            else:
+                message = "Participas en el ranking como Anónimo."
+            ranking_consent_feedback.value = message
             ranking_consent_feedback.color = TEAL
             await load_ranking()
         except SupabaseError as exc:
@@ -1952,6 +1984,14 @@ def main(page: ft.Page) -> None:
         page.update()
 
     save_ranking_consent_button.on_click = save_ranking_consent
+
+    def ranking_consent_changed(e: ft.Event[ft.Checkbox]) -> None:
+        ranking_show_username.disabled = not bool(ranking_consent.value)
+        if ranking_show_username.disabled:
+            ranking_show_username.value = False
+        page.update()
+
+    ranking_consent.on_change = ranking_consent_changed
 
     async def load_ranking() -> None:
         if not session or supabase is None:
@@ -2101,11 +2141,12 @@ def main(page: ft.Page) -> None:
             support_panel,
             _section_heading("Participación en el ranking"),
             ft.Text(
-                "Si lo activas, se mostrarán tu nickname, parcelas totales y AB netos del mes. Puedes retirarlo cuando quieras.",
+                "La participación está desactivada por defecto. Si la activas, tus parcelas y AB netos del mes aparecerán como Anónimo, salvo que marques mostrar tu nickname. Puedes retirarte cuando quieras.",
                 size=12,
                 color=MUTED,
             ),
             ranking_consent,
+            ranking_show_username,
             save_ranking_consent_button,
             ranking_consent_feedback,
         ],
