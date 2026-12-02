@@ -47,6 +47,15 @@ APP_NAME = "Atlas Earth Calc"
 REGULAR_GAMES_BEFORE_GOLF_SWITCH = ("Bowling", "Fishing", "Golf (V)", "Racer", "Warship")
 REGULAR_GAMES_AFTER_GOLF_SWITCH = ("Bowling", "Fishing", "Golf", "Racer", "Warship")
 SATURDAY_GLOBAL_GAMES = ("Bowling", "Fishing(V)", "Golf (V)", "Racer(V)", "Warship")
+GAME_DISPLAY_NAMES = {
+    "Golf (V)": "Golf Vintage",
+    "Fishing(V)": "Fishing Vintage",
+    "Racer(V)": "Racer Vintage",
+}
+
+
+def _game_option(game: str) -> ft.DropdownOption:
+    return ft.DropdownOption(key=game, text=GAME_DISPLAY_NAMES.get(game, game))
 
 
 def _games_for_event_format(event_format: str, event_date: date) -> tuple[str, ...]:
@@ -105,7 +114,7 @@ def _set_event_game_options(
     preferred_game: str | None = None,
 ) -> None:
     games = _games_for_event_format(event_format, event_date)
-    field.options = [ft.DropdownOption(key=game, text=game) for game in games]
+    field.options = [_game_option(game) for game in games]
     if field.value not in games:
         field.value = preferred_game if preferred_game in games else (games[0] if games else None)
 PRIZE_TIERS = ((4, 25), (26, 50), (51, 100), (101, 500), (501, 1500))
@@ -560,7 +569,7 @@ def main(page: ft.Page) -> None:
         label="Minijuego",
         value=expected_regular_game(prediction_event_date),
         options=[
-            ft.DropdownOption(key=game, text=game)
+            _game_option(game)
             for game in _prediction_games_for_date(prediction_event_date)
         ],
         expand=True,
@@ -580,7 +589,7 @@ def main(page: ft.Page) -> None:
         label="Minijuego",
         value=expected_regular_game(result_event_date),
         options=[
-            ft.DropdownOption(key=game, text=game)
+            _game_option(game)
             for game in _games_for_event_format("regular_tournament", result_event_date)
         ],
         expand=True,
@@ -729,7 +738,7 @@ def main(page: ft.Page) -> None:
     admin_game_field = ft.Dropdown(
         label="Minijuego", value=expected_regular_game(admin_event_date),
         options=[
-            ft.DropdownOption(key=game, text=game)
+            _game_option(game)
             for game in _games_for_event_format("regular_tournament", admin_event_date)
         ],
         expand=True,

@@ -17,6 +17,7 @@ from atlas_planner.app import (
     _build_support_ticket_payload,
     _picker_selected_date,
     _games_for_event_format,
+    _game_option,
     _prediction_games_for_date,
     _prediction_date_warning,
     _next_event_date,
@@ -54,6 +55,10 @@ class AdminImportTests(unittest.TestCase):
         self.assertEqual(set(regular_before_switch), {"Bowling", "Fishing", "Golf (V)", "Racer", "Warship"})
         self.assertEqual(set(regular_after_switch), {"Bowling", "Fishing", "Golf", "Racer", "Warship"})
         self.assertEqual(set(saturday), {"Bowling", "Fishing(V)", "Golf (V)", "Racer(V)", "Warship"})
+        self.assertEqual(
+            [_game_option(game).text for game in saturday],
+            ["Bowling", "Fishing Vintage", "Golf Vintage", "Racer Vintage", "Warship"],
+        )
 
     def test_picker_corrects_utc_timestamp_to_madrid_winter_date(self):
         selected = _picker_selected_date("2026-10-25T23:00:00Z", date(2026, 10, 25))
