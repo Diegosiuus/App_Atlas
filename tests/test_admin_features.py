@@ -15,6 +15,7 @@ from atlas_planner.app import (
     _approved_game_sessions,
     _build_support_ticket_payload,
     _picker_selected_date,
+    PREDICTION_GAMES,
     _build_profile_payload,
     _load_local_records,
     _local_registry_path,
@@ -24,13 +25,27 @@ from atlas_planner.supabase_api import SupabaseConfig
 
 
 class AdminImportTests(unittest.TestCase):
-    def test_picker_prefers_control_calendar_date_over_utc_event_date(self):
-        selected = _picker_selected_date(date(2026, 10, 26), "2026-10-25T23:00:00Z")
+    def test_prediction_game_options_exclude_new_golf_but_keep_golf_vintage(self):
+        self.assertNotIn("Golf", PREDICTION_GAMES)
+        self.assertIn("Golf (V)", PREDICTION_GAMES)
+
+    def test_picker_corrects_utc_timestamp_to_madrid_winter_date(self):
+        selected = _picker_selected_date("2026-10-25T23:00:00Z", date(2026, 10, 25))
 
         self.assertEqual(selected, date(2026, 10, 26))
 
-    def test_picker_uses_event_date_only_when_control_value_is_missing(self):
-        selected = _picker_selected_date(None, "2026-10-26")
+    def test_picker_keeps_monday_instead_of_shifting_to_sunday(self):
+        selected = _picker_selected_date("2026-12-06T23:00:00Z", date(2026, 12, 6))
+
+        self.assertEqual(selected, date(2026, 12, 7))
+
+    def test_picker_corrects_utc_timestamp_to_madrid_summer_date(self):
+        selected = _picker_selected_date("2026-06-30T22:00:00Z", None)
+
+        self.assertEqual(selected, date(2026, 7, 1))
+
+    def test_picker_corrects_event_timestamp_even_if_control_value_is_previous_day(self):
+        selected = _picker_selected_date("2026-10-25T23:00:00Z", date(2026, 10, 26))
 
         self.assertEqual(selected, date(2026, 10, 26))
 
@@ -56,13 +71,15 @@ class AdminImportTests(unittest.TestCase):
                 {bracket: "0" for bracket in ((4, 25), (26, 50), (51, 100), (101, 500), (501, 1500))},
             )
 
-    def test_admin_event_rejects_tier_sum_over_pool(self):
-        with self.assertRaisesRegex(ValueError, "no puede superar"):
-            _build_admin_event_payload(
-                "Racer", date(2026, 9, 21), "100",
-                {1: "20", 2: "15", 3: "10"},
-                {bracket: "30" for bracket in ((4, 25), (26, 50), (51, 100), (101, 500), (501, 1500))},
-            )
+    def test_admin_event_tier_awards_are_per_player_not_capped_by_pool(self):
+        payload = _build_admin_event_payload(
+            "Racer", date(2026, 9, 21), "100",
+            {1: "20", 2: "15", 3: "10"},
+            {bracket: "30" for bracket in ((4, 25), (26, 50), (51, 100), (101, 500), (501, 1500))},
+        )
+
+        self.assertEqual(payload["total_coins"], 100)
+        self.assertGreater(sum(tier["coins_awarded"] for tier in payload["tiers"]), 100)
 
     def test_admin_event_rejects_game_outside_confirmed_rotation(self):
         with self.assertRaisesRegex(ValueError, "corresponde a"):
@@ -178,7 +195,7 @@ class AdminImportTests(unittest.TestCase):
             _admin_import_rows("Racer 23-09-2026 25 123 1000 200 180 NA")
 
     def test_discontinued_saturday_rows_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "ya no se celebran"):
+        with self.assertRaisesRegex(ValueError, "torneos especiales"):
             _admin_import_rows("Racer 26-09-2026 25 123 1000 200 720 NA NA")
 
     def test_training_observations_are_mapped_without_identity(self):

@@ -138,7 +138,7 @@ class MinigameModelTests(unittest.TestCase):
 
     def test_regular_tournament_duration_and_last_saturdays_are_excluded(self):
         self.assertEqual(infer_event_duration_minutes(PREDICTION_DATE, "Racer"), 720)
-        with self.assertRaisesRegex(ValueError, "ya no se celebran"):
+        with self.assertRaisesRegex(ValueError, "torneos especiales"):
             infer_event_duration_minutes("2026-08-29", "Racer")
 
     def test_rotation_maps_the_confirmed_anchor_and_next_event_dates(self):
@@ -146,7 +146,8 @@ class MinigameModelTests(unittest.TestCase):
         self.assertEqual(expected_regular_game("2026-04-06"), "Bowling")
         self.assertEqual(expected_regular_game("2026-04-07"), "Racer")
         self.assertEqual(expected_regular_game("2026-04-09"), "Fishing")
-        self.assertEqual(expected_regular_game("2026-04-12"), "Golf")
+        self.assertEqual(expected_regular_game("2026-04-12"), "Golf (V)")
+        self.assertEqual(expected_regular_game("2026-12-06"), "Warship")
 
     def test_rejects_game_that_does_not_match_rotation(self):
         with self.assertRaisesRegex(ValueError, "corresponde a"):

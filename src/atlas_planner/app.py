@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -44,6 +44,7 @@ AMBER = "#C77B14"
 RED = "#A83B3B"
 BORDER = "#DCE5E2"
 APP_NAME = "Atlas Earth Calc"
+PREDICTION_GAMES = ACTIVE_GAMES - {"Golf"}
 PRIZE_TIERS = ((4, 25), (26, 50), (51, 100), (101, 500), (501, 1500))
 
 
@@ -66,25 +67,47 @@ def _money(value: float | int) -> str:
     return f"${value:,.2f}"
 
 
-def _picker_selected_date(control_value: object, event_value: object = None) -> date | None:
-    # Flet's DatePicker updates control.value before calling on_change. Prefer
-    # it over event.data, which may be serialized as a UTC timestamp and can
-    # therefore carry the previous calendar date in Europe/Madrid.
-    for value in (control_value, event_value):
+def _picker_selected_date(event_value: object, control_value: object) -> date | None:
+    # Flet/Pyodide can serialize local midnight as a UTC timestamp. Convert
+    # UTC timestamps to Europe/Madrid without ZoneInfo/tzdata, which is not
+    # bundled in the static Pyodide app. A control datetime with another
+    # offset already carries its calendar-local date.
+    # event.data contains the original picker selection; control.value can
+    # already have been normalized to the previous UTC day by the web client.
+    for value in (event_value, control_value):
         if isinstance(value, datetime):
-            return value.date()
+            return _picker_datetime_to_madrid_date(value)
         if isinstance(value, date):
             return value
         if isinstance(value, str):
-            try:
-                return date.fromisoformat(value[:10])
-            except ValueError:
+            if "T" in value:
                 try:
                     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 except ValueError:
                     continue
-                return parsed.date()
+                return _picker_datetime_to_madrid_date(parsed)
+            try:
+                return date.fromisoformat(value[:10])
+            except ValueError:
+                continue
     return None
+
+
+def _picker_datetime_to_madrid_date(value: datetime) -> date:
+    """Return a DatePicker timestamp's calendar day in mainland Spain."""
+    if value.tzinfo is None or value.utcoffset() != timedelta(0):
+        return value.date()
+
+    utc_value = value.astimezone(timezone.utc)
+    year = utc_value.year
+    march_last_day = date(year, 3, 31)
+    october_last_day = date(year, 10, 31)
+    dst_start_day = march_last_day - timedelta(days=(march_last_day.weekday() + 1) % 7)
+    dst_end_day = october_last_day - timedelta(days=(october_last_day.weekday() + 1) % 7)
+    dst_start = datetime.combine(dst_start_day, datetime.min.time(), timezone.utc).replace(hour=1)
+    dst_end = datetime.combine(dst_end_day, datetime.min.time(), timezone.utc).replace(hour=1)
+    offset_hours = 2 if dst_start <= utc_value < dst_end else 1
+    return (utc_value + timedelta(hours=offset_hours)).date()
 
 
 def _build_admin_event_payload(
@@ -269,7 +292,7 @@ def _next_event_date(today: date | None = None) -> date:
         candidate = start + timedelta(days=offset)
         if candidate.weekday() in NORMAL_EVENT_WEEKDAYS:
             try:
-                if expected_regular_game(candidate) in ACTIVE_GAMES:
+                if expected_regular_game(candidate) in PREDICTION_GAMES:
                     return candidate
             except ValueError:
                 continue
@@ -471,7 +494,7 @@ def main(page: ft.Page) -> None:
     game_field = ft.Dropdown(
         label="Minijuego",
         value=expected_regular_game(prediction_event_date),
-        options=[ft.DropdownOption(key=game, text=game) for game in sorted(ACTIVE_GAMES)],
+        options=[ft.DropdownOption(key=game, text=game) for game in sorted(PREDICTION_GAMES)],
         expand=True,
     )
     date_field = ft.Button(
@@ -678,7 +701,7 @@ def main(page: ft.Page) -> None:
 
     def update_selected_date(e: ft.Event[ft.DatePicker], *, for_result: bool) -> None:
         nonlocal prediction_event_date, result_event_date
-        selected = _picker_selected_date(e.control.value, e.data)
+        selected = _picker_selected_date(e.data, e.control.value)
         if selected is None:
             return
         selected_game_field = result_game_field if for_result else game_field
@@ -697,10 +720,15 @@ def main(page: ft.Page) -> None:
             feedback.value = str(exc)
             page.update()
             return
-        if not (for_result and result_format_field.value == "saturday_global"):
-            selected_game_field.value = expected_game
-        feedback.value = ""
-        feedback.color = MUTED
+        if not for_result and expected_game == "Golf":
+            feedback.value = "El Golf nuevo todavía no tiene datos para generar predicciones."
+            feedback.color = RED
+        else:
+            feedback.value = (
+                "" if game == expected_game
+                else f"Esta fecha corresponde a {expected_game}, no a {game}."
+            )
+            feedback.color = RED if game != expected_game else MUTED
         if for_result:
             result_event_date = selected
             result_date_field.content = selected.strftime("%d/%m/%Y")
@@ -723,6 +751,8 @@ def main(page: ft.Page) -> None:
                 feedback.color = AMBER
                 page.update()
                 return
+            if not for_result and expected_regular_game(event_date) == "Golf":
+                raise ValueError("El Golf nuevo todavía no tiene datos para generar predicciones.")
             infer_event_duration_minutes(event_date, game)
             feedback.value = ""
             feedback.color = MUTED
@@ -747,7 +777,7 @@ def main(page: ft.Page) -> None:
 
     async def update_admin_event_date(e: ft.Event[ft.DatePicker]) -> None:
         nonlocal admin_event_date
-        selected = _picker_selected_date(e.control.value, e.data)
+        selected = _picker_selected_date(e.data, e.control.value)
         if selected is None:
             return
         try:
@@ -764,8 +794,6 @@ def main(page: ft.Page) -> None:
             admin_event_date_button.content = selected.strftime("%d/%m/%Y")
             if admin_format_field.value == "regular_tournament":
                 admin_game_field.value = expected_regular_game(selected)
-            admin_feedback.value = ""
-            admin_feedback.color = MUTED
             await load_admin_event_data()
         page.update()
 
@@ -778,13 +806,18 @@ def main(page: ft.Page) -> None:
                 if admin_event_date.weekday() != 5 or game not in SPECIAL_GAMES:
                     raise ValueError("El torneo mundial requiere un juego y fecha de sábado válidos.")
             else:
-                infer_event_duration_minutes(admin_event_date, game)
+                expected_game = expected_regular_game(admin_event_date)
         except ValueError as exc:
             admin_feedback.value = str(exc)
             admin_feedback.color = RED
         else:
-            admin_feedback.value = "Minijuego correcto para esta fecha."
-            admin_feedback.color = MUTED
+            if admin_format_field.value == "regular_tournament" and game != expected_game:
+                admin_feedback.value = f"Esta fecha corresponde a {expected_game}, no a {game}."
+                admin_feedback.color = RED
+            else:
+                await load_admin_event_data()
+                admin_feedback.value = "Minijuego correcto para esta fecha."
+                admin_feedback.color = MUTED
         page.update()
 
     admin_game_field.on_change = admin_game_changed
@@ -801,7 +834,8 @@ def main(page: ft.Page) -> None:
                 admin_feedback.color = MUTED
         else:
             try:
-                admin_game_field.value = expected_regular_game(admin_event_date)
+                expected_game = expected_regular_game(admin_event_date)
+                admin_game_field.value = expected_game
                 admin_feedback.value = ""
                 admin_feedback.color = MUTED
             except ValueError as exc:
@@ -1529,6 +1563,8 @@ def main(page: ft.Page) -> None:
             page.update()
             return
         try:
+            if expected_regular_game(prediction_event_date) == "Golf":
+                raise ValueError("El Golf nuevo todavía no tiene datos para generar predicciones.")
             prediction = predict_event(
                 records,
                 game_field.value or "Racer",

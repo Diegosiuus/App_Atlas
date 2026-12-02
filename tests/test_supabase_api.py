@@ -162,20 +162,18 @@ assert SupabaseConfig
         self.assertNotIn("user_id", request.full_url)
 
     @patch("atlas_planner.supabase_api.urlopen")
-    def test_game_history_is_filtered_to_the_authenticated_user(self, mocked_urlopen):
+    def test_game_history_uses_authenticated_paged_history_rpc(self, mocked_urlopen):
         response = BytesIO(b'[{"game":"Racer","victories":20}]')
         response.__enter__ = lambda obj: obj
         response.__exit__ = lambda *args: None
         mocked_urlopen.return_value = response
 
-        history = self.config.get_game_sessions("user-1", "user-access-token")
+        history = self.config.get_game_sessions_page(100, 0, "user-access-token")
 
         self.assertEqual(history, [{"game": "Racer", "victories": 20}])
         request = mocked_urlopen.call_args.args[0]
-        self.assertIn("user_id=eq.user-1", request.full_url)
-        self.assertIn("review_status=eq.approved", request.full_url)
-        self.assertIn("coins_earned", request.full_url)
-        self.assertIn("order=event_date.desc,created_at.desc", request.full_url)
+        self.assertIn("/rest/v1/rpc/get_my_game_history", request.full_url)
+        self.assertEqual(json.loads(request.data), {"p_limit": 100, "p_offset": 0})
         self.assertEqual(request.get_header("Authorization"), "Bearer user-access-token")
 
     @patch("atlas_planner.supabase_api.urlopen")
@@ -227,6 +225,7 @@ assert SupabaseConfig
         mocked_urlopen.return_value = response
         event = {
             "game": "Racer", "event_date": "2026-09-21", "duration_minutes": 720,
+            "event_format": "regular_tournament", "event_start_local": None,
             "total_coins": 1000,
             "tiers": [
                 {"position_min": 1, "position_max": 1, "coins_awarded": 20},
@@ -239,12 +238,15 @@ assert SupabaseConfig
         self.config.save_admin_event_data(event, "user-access-token")
 
         request = mocked_urlopen.call_args.args[0]
-        self.assertIn("admin_save_event_data", request.full_url)
-        self.assertEqual(json.loads(request.data)["p_tiers"], event["tiers"])
+        self.assertIn("admin_upsert_event_v2", request.full_url)
+        payload = json.loads(request.data)
+        self.assertEqual(payload["p_tiers"], event["tiers"])
+        self.assertEqual(payload["p_event_format"], "regular_tournament")
+        self.assertEqual(payload["p_event_start_local"], None)
         self.assertEqual(request.get_header("Authorization"), "Bearer user-access-token")
 
     @patch("atlas_planner.supabase_api.urlopen")
-    def test_admin_event_lookup_is_by_date_and_returns_existing_game(self, mocked_urlopen):
+    def test_admin_event_lookup_uses_selected_game_date_and_format(self, mocked_urlopen):
         event_response = BytesIO(b'[{"id":42,"game":"Warship","total_coins":500,"event_format":"regular_tournament","archived":false}]')
         event_response.__enter__ = lambda obj: obj
         event_response.__exit__ = lambda *args: None
@@ -253,13 +255,15 @@ assert SupabaseConfig
         tiers_response.__exit__ = lambda *args: None
         mocked_urlopen.side_effect = [event_response, tiers_response]
 
-        event = self.config.get_admin_event_data("2026-04-05", "user-access-token")
+        event = self.config.get_admin_event_data(
+            "Warship", "2026-04-05", "regular_tournament", "user-access-token"
+        )
 
         self.assertEqual(event["game"], "Warship")
         request = mocked_urlopen.call_args_list[0].args[0]
+        self.assertIn("game=eq.Warship", request.full_url)
         self.assertIn("event_date=eq.2026-04-05", request.full_url)
         self.assertIn("event_format=eq.regular_tournament", request.full_url)
-        self.assertNotIn("game=eq.", request.full_url)
 
     @patch("atlas_planner.supabase_api.urlopen")
     def test_admin_observation_uses_dedicated_rpc(self, mocked_urlopen):
