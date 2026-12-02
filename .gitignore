@@ -20,3 +20,5 @@ htmlcov/
 /jugadores_excluidos.txt
 /src/atlas_planner/data/registro_juegos.txt
 /data/private/
+HANDOFF*.md
+/.private-local/
