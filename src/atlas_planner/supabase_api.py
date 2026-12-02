@@ -20,13 +20,8 @@ except ImportError:  # python-dotenv is unavailable in the Pyodide browser runti
 
 PROFILE_COLUMNS = (
     "user_id,username,common_parcels,rare_parcels,epic_parcels,legendary_parcels,"
-    "badge_count,normal_boost_hours_per_day,srb_boost_hours_per_month"
+    "badge_count,normal_boost_hours_per_day,srb_boost_hours_per_month,ranking_opt_in"
 )
-GAME_SESSION_COLUMNS = (
-    "id,game,event_date,victories,final_position,coins_earned,losses,activity_phase,review_status,created_at"
-)
-
-
 class SupabaseError(RuntimeError):
     """A user-safe error returned by Supabase or the network layer."""
 
@@ -291,14 +286,66 @@ class SupabaseConfig:
             raise SupabaseError("Supabase no confirmó el guardado del perfil.")
         return result[0]
 
-    def get_game_sessions(self, user_id: str, access_token: str) -> list[dict]:
-        query = quote(user_id, safe="")
-        return self._request(
-            f"/rest/v1/player_game_sessions?select={GAME_SESSION_COLUMNS}"
-            f"&user_id=eq.{query}&review_status=eq.approved"
-            f"&order=event_date.desc,created_at.desc&limit=100",
+    def get_game_sessions_page(
+        self, limit: int, offset: int, access_token: str
+    ) -> list[dict]:
+        result = self._request(
+            "/rest/v1/rpc/get_my_game_history",
+            method="POST",
+            payload={"p_limit": limit, "p_offset": offset},
             access_token=access_token,
         )
+        if not isinstance(result, list):
+            raise SupabaseError("Supabase devolvió una página de historial inesperada.")
+        return result
+
+    def get_my_coin_summary(self, access_token: str) -> list[dict]:
+        result = self._request(
+            "/rest/v1/rpc/get_my_coin_summary",
+            method="POST",
+            payload={},
+            access_token=access_token,
+        )
+        if not isinstance(result, list):
+            raise SupabaseError("Supabase devolvió un resumen de AB inesperado.")
+        return result
+
+    def set_ranking_consent(self, enabled: bool, access_token: str) -> None:
+        self._request(
+            "/rest/v1/rpc/set_my_ranking_consent",
+            method="POST",
+            payload={"p_enabled": enabled},
+            access_token=access_token,
+        )
+
+    def get_public_leaderboard(self, metric: str, access_token: str) -> list[dict]:
+        if metric not in {"parcels", "monthly_ab"}:
+            raise ValueError("Métrica de ranking no válida.")
+        result = self._request(
+            "/rest/v1/rpc/get_public_leaderboard",
+            method="POST",
+            payload={"p_metric": metric},
+            access_token=access_token,
+        )
+        if not isinstance(result, list):
+            raise SupabaseError("Supabase devolvió un ranking inesperado.")
+        return result
+
+    def get_event_schedule(
+        self, game: str, event_date: str, access_token: str
+    ) -> dict | None:
+        query = urlencode({
+            "select": "id,game,event_date,duration_minutes,event_format,event_start_at,event_start_local,total_coins,archived",
+            "game": f"eq.{game}",
+            "event_date": f"eq.{event_date}",
+            "event_format": "in.(regular_tournament,saturday_global)",
+            "archived": "eq.false",
+            "limit": "1",
+        })
+        rows = self._request(
+            f"/rest/v1/minigame_events?{query}", access_token=access_token
+        )
+        return rows[0] if isinstance(rows, list) and rows else None
 
     def game_session_exists(
         self, user_id: str, game: str, event_date: str, access_token: str
@@ -405,22 +452,27 @@ class SupabaseConfig:
 
     def save_admin_event_data(self, event: dict, access_token: str) -> None:
         self._request(
-            "/rest/v1/rpc/admin_save_event_data", method="POST",
+            "/rest/v1/rpc/admin_upsert_event_v2", method="POST",
             payload={
                 "p_game": event["game"],
                 "p_event_date": event["event_date"],
+                "p_event_format": event["event_format"],
                 "p_duration_minutes": event["duration_minutes"],
-                "p_total_coins": event["total_coins"],
-                "p_tiers": event["tiers"],
+                "p_event_start_local": event.get("event_start_local"),
+                "p_total_coins": event.get("total_coins"),
+                "p_tiers": event.get("tiers"),
             },
             access_token=access_token,
         )
 
-    def get_admin_event_data(self, event_date: str, access_token: str) -> dict | None:
+    def get_admin_event_data(
+        self, game: str, event_date: str, event_format: str, access_token: str
+    ) -> dict | None:
         query = urlencode({
-            "select": "id,game,total_coins,duration_minutes,event_format,archived",
+            "select": "id,game,event_date,total_coins,duration_minutes,event_format,event_start_at,event_start_local,archived",
+            "game": f"eq.{game}",
             "event_date": f"eq.{event_date}",
-            "event_format": "eq.regular_tournament",
+            "event_format": f"eq.{event_format}",
             "archived": "eq.false",
             "limit": "1",
         })

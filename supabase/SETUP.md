@@ -5,8 +5,9 @@ Run migrations `0001_initial_schema.sql`, `0002_player_game_results.sql`,
 `0005_archive_discontinued_saturdays.sql`, `0006_admin_event_forms_and_tiers.sql`,
 `0007_fix_admin_result_rejection.sql`, `0008_enforce_tournament_rotation.sql`,
 `0009_top_three_individual_awards.sql`, `0010_store_top_three_without_training.sql`,
-`0011_player_history_and_training_scope.sql`, and finally
-`0012_support_feedback.sql`, in that order in the Supabase SQL Editor.
+`0011_player_history_and_training_scope.sql`, `0012_support_feedback.sql`, and
+finally `0013_rewards_saturday_events_and_golf_v.sql`, in that order in the
+Supabase SQL Editor.
 Migration 0004 preserves existing results,
 archives legacy events (while recognizing eligible 12-hour regular events),
 and adds experimental fields without deleting the old play-time column.
@@ -22,8 +23,10 @@ archives invalid active event rows without deleting them, and limits current
 regular tournaments to one active event per date. Admin event data is loaded and
 updated by date; player and admin forms report rotation mismatches before saving.
 Migration 0009 adds separate awards for places 1, 2, and 3 to each event. Existing
-events retain their five aggregate bands and must have the three individual awards
-filled in before they are considered complete for observation entry or approval.
+events retain their five bands; together the three individual awards and five
+band awards form the eight award rows required before an event can train the
+prediction model. Approval of a player's own result does not depend on the awards
+being complete.
 Migration 0010 was superseded by 0011. Migration 0011 limits manual anonymous
 observations to positions 25, 50, 100, 500, and 1500; lets players record any
 positive final position; and stores zero coins for positions above 1500. Player
@@ -34,6 +37,14 @@ positions 1–3 or above 1500 remain only in the player's history. If the event 
 completed after approval, those eligible results are synchronized automatically.
 Migration 0012 adds private support reports, user submission limits, and
 admin-only report review/status functions.
+Migration 0013 adds net AB accounting, explicit ranking consent, paged approved
+history, annual/monthly coin summaries, and an opt-in public leaderboard. It also
+adds manually scheduled Saturday global tournaments, preserves their local
+Europe/Madrid start time, renames regular Golf history through 3 December 2026
+to Golf (V), and reserves the new Golf rotation from 13 December 2026 onward.
+Saturday tournaments are kept for history and rewards; they are excluded from
+the regular 12-hour prediction model. The same migration validates the
+relationship between recorded defeats and paid continuations.
 
 After you have signed up and confirmed your own account, grant that account
 administrator access from the SQL Editor. Replace the email with the exact
@@ -51,14 +62,20 @@ tokens, while privileged work is restricted to database functions that check
 the authenticated user's admin row.
 
 In the Admin screen, save the event date, total coin pool, the individual awards
-for places 1, 2, and 3, and the aggregate coins for each rank band. The five band
-amounts represent the coins awarded collectively to players in that band; they
-are not individual payouts. Then add anonymous observations individually or
+for places 1, 2, and 3, and the per-player award for each rank band. Each entered
+band amount is paid to every player in that band; it is not divided among them
+and does not need to sum to the event's total coin pool. The total pool is stored
+as separate event information. Then add anonymous observations individually or
 review submitted player results.
 Regular tournaments on Monday, Tuesday, Thursday, or Sunday are accepted.
-Legacy data, including discontinued Saturday events, is retained but excluded
-from predictions. A user's result stays private and pending until approved;
-only approved result data is copied to the anonymous model table.
+Saturday global tournaments last two hours, are selected manually by game, and
+may begin Friday night if they end on the local Saturday date. Register their
+start time in Spain's Europe/Madrid timezone. Saturday results and awards are
+kept for history and net AB totals, but excluded from predictions. Legacy data,
+including earlier Saturday events, is retained but excluded from predictions.
+A user's result stays private and pending until approved; only eligible results
+from regular 12-hour tournaments at positions 4 through 1500 are copied to the
+anonymous model table.
 
 To enable email alerts for support reports, verify a sender domain with Resend,
 then link the Supabase CLI to this project and configure the function secrets:

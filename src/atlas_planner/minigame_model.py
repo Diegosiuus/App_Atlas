@@ -15,15 +15,18 @@ from typing import Iterable, Sequence
 
 
 TARGET_POSITIONS = (25, 50, 100, 500, 1500)
-ARCHIVED_GAMES = frozenset({"Racer(V)", "Fishing(V)"})
+ARCHIVED_GAMES = frozenset({"Racer(V)", "Fishing(V)", "Golf (V)"})
 ACTIVE_GAMES = frozenset(
     {"Racer", "Fishing", "Golf", "Warship", "Bowling"}
 )
+SPECIAL_GAMES = frozenset({"Racer", "Fishing", "Golf", "Golf (V)", "Warship", "Bowling", "Fishing(V)", "Racer(V)"})
+REGULAR_GAMES = ACTIVE_GAMES | {"Golf (V)"}
 NORMAL_EVENT_WEEKDAYS = frozenset({0, 1, 3, 6})  # Monday, Tuesday, Thursday, Sunday
 TOURNAMENT_DURATION_MINUTES = 12 * 60
 GAME_ROTATION = ("Racer", "Fishing", "Golf", "Warship", "Bowling")
 ROTATION_ANCHOR_DATE = date(2026, 4, 5)
 ROTATION_ANCHOR_GAME = "Warship"
+GOLF_V_LAST_REGULAR_DATE = date(2026, 12, 3)
 
 
 @dataclass(frozen=True)
@@ -83,17 +86,18 @@ def expected_regular_game(value: date | str) -> str:
             if current.weekday() in NORMAL_EVENT_WEEKDAYS:
                 game_index = (game_index - 1) % len(GAME_ROTATION)
             current -= timedelta(days=1)
-    return GAME_ROTATION[game_index]
+    game = GAME_ROTATION[game_index]
+    if game == "Golf" and event_date <= GOLF_V_LAST_REGULAR_DATE:
+        return "Golf (V)"
+    return game
 
 
 def infer_event_duration_minutes(value: date | str, game: str) -> int:
     event_date = _as_date(value)
-    if game in ARCHIVED_GAMES:
-        raise ValueError(f"{game} está archivado y no se usa en predicciones actuales.")
-    if game not in ACTIVE_GAMES:
-        raise ValueError(f"unknown active game: {game}")
+    if game not in REGULAR_GAMES:
+        raise ValueError(f"{game} no es un juego de torneo regular.")
     if is_last_saturday(event_date):
-        raise ValueError("Los eventos del último sábado ya no se celebran y solo se conservan como histórico.")
+        raise ValueError("Los sábados tienen torneos especiales, no torneos regulares.")
     if event_date.weekday() not in NORMAL_EVENT_WEEKDAYS:
         raise ValueError("Los torneos regulares se juegan lunes, martes, jueves y domingo.")
     expected_game = expected_regular_game(event_date)
@@ -125,6 +129,8 @@ def load_records(file_path: str | Path) -> list[GameRecord]:
 
             game, raw_date, position, victories, pool, payout, played, duration, player = fields
             event_date = _as_date(raw_date)
+            if game == "Golf" and event_date <= GOLF_V_LAST_REGULAR_DATE:
+                game = "Golf (V)"
             duration_value = None if duration.upper() == "NA" else int(duration)
             if duration_value is None:
                 duration_value = infer_event_duration_minutes(event_date, game)
@@ -149,7 +155,7 @@ def _active_records(records: Iterable[GameRecord]) -> list[GameRecord]:
         record for record in records
         if record.game not in ARCHIVED_GAMES
         and not record.archived
-        and record.event_format != "legacy"
+        and record.event_format not in {"legacy", "saturday_global"}
         and record.game in ACTIVE_GAMES
         and record.duration_minutes == TOURNAMENT_DURATION_MINUTES
         and not is_last_saturday(record.event_date)
@@ -200,6 +206,14 @@ def _day_weight(past_date: date, target_date: date) -> float:
     return 1 / (1 + abs(past_date.day - target_date.day) / 8)
 
 
+def _recency_weight(past_date: date, target_date: date, half_life_days: int | None) -> float:
+    if half_life_days is None:
+        return 1.0
+    if half_life_days <= 0:
+        raise ValueError("recency half-life must be positive")
+    return 2 ** (-max(0, (target_date - past_date).days) / half_life_days)
+
+
 def _pool_weight(past_pool: int, target_pool: float) -> float:
     if past_pool <= 0 or target_pool <= 0:
         return 1.0
@@ -230,6 +244,7 @@ def estimate_event_pool(
     game: str,
     event_date: date | str,
     duration_minutes: int | None = None,
+    recency_half_life_days: int | None = None,
 ) -> dict[str, int | float | str | bool]:
     """Estimate the event pool from one historical row per comparable event."""
     target_date = _as_date(event_date)
@@ -237,8 +252,9 @@ def estimate_event_pool(
         raise ValueError(f"{game} is archived and excluded from active predictions")
     if game not in ACTIVE_GAMES:
         raise ValueError(f"unknown active game: {game}")
-    target_duration = duration_minutes or infer_event_duration_minutes(target_date, game)
-    if target_duration != TOURNAMENT_DURATION_MINUTES or is_last_saturday(target_date):
+    expected_duration = infer_event_duration_minutes(target_date, game)
+    target_duration = duration_minutes or expected_duration
+    if target_duration != expected_duration:
         raise ValueError("Solo se admiten torneos regulares confirmados de 12 horas.")
     history = [event for event in _events(records) if event["game"] == game]
     history = [event for event in history if event["date"] < target_date]
@@ -249,7 +265,8 @@ def estimate_event_pool(
     weighted = [
         (
             float(event["pool"]) * target_duration / int(event["duration"]),
-            _day_weight(event["date"], target_date),
+            _day_weight(event["date"], target_date)
+            * _recency_weight(event["date"], target_date, recency_half_life_days),
         )
         for event in comparable
     ]
@@ -276,6 +293,7 @@ def estimate_victories_for_position(
     target_pool: float,
     event_date: date | str,
     duration_minutes: int,
+    recency_half_life_days: int | None = None,
 ) -> dict[str, int | float | str | bool]:
     """Estimate wins using weighted historical analogs grouped by event."""
     if target_position not in TARGET_POSITIONS:
@@ -349,6 +367,7 @@ def estimate_victories_for_position(
                 best_position_weight
                 * _pool_weight(int(event["pool"]), target_pool)
                 * _day_weight(event["date"], target_date)
+                * _recency_weight(event["date"], target_date, recency_half_life_days)
             )
         event_estimates.append((event_wins, event_weight))
 
@@ -381,14 +400,16 @@ def predict_event(
     event_date: date | str,
     player: str | None = None,
     duration_minutes: int | None = None,
+    recency_half_life_days: int | None = None,
 ) -> dict[str, object]:
     """Forecast the pool and wins thresholds for a regular 12-hour tournament."""
     records = list(records)
     target_date = _as_date(event_date)
-    duration = duration_minutes or infer_event_duration_minutes(target_date, game)
-    if duration != TOURNAMENT_DURATION_MINUTES or is_last_saturday(target_date):
-        raise ValueError("No hay torneos regulares en los últimos sábados del mes.")
-    pool = estimate_event_pool(records, game, target_date, duration)
+    expected_duration = infer_event_duration_minutes(target_date, game)
+    duration = duration_minutes or expected_duration
+    if duration != expected_duration or duration != TOURNAMENT_DURATION_MINUTES:
+        raise ValueError("Solo se predicen torneos regulares confirmados de 12 horas.")
+    pool = estimate_event_pool(records, game, target_date, duration, recency_half_life_days)
     raw_thresholds = {
         position: estimate_victories_for_position(
             records,
@@ -397,6 +418,7 @@ def predict_event(
             float(pool["estimated_coins"]),
             target_date,
             duration,
+            recency_half_life_days,
         )
         for position in TARGET_POSITIONS
     }
@@ -427,7 +449,8 @@ def _mae(errors: Sequence[float]) -> float | None:
 
 
 def backtest_by_event(
-    records: Iterable[GameRecord], min_prior_events: int = 10
+    records: Iterable[GameRecord], min_prior_events: int = 1,
+    recency_half_life_days: int | None = None,
 ) -> dict[str, object]:
     """Chronologically backtest pool and exact-threshold wins by whole event."""
     all_records = _active_records(records)
@@ -460,7 +483,9 @@ def backtest_by_event(
         if not prior_game_events:
             continue
         try:
-            pool_forecast = estimate_event_pool(history, game, event_date, duration)
+            pool_forecast = estimate_event_pool(
+                history, game, event_date, duration, recency_half_life_days
+            )
         except ValueError:
             continue
         actual_pool = int(event["pool"])
@@ -492,6 +517,7 @@ def backtest_by_event(
                     float(pool_forecast["estimated_coins"]),
                     event_date,
                     duration,
+                    recency_half_life_days,
                 )
             except ValueError:
                 continue
@@ -535,6 +561,9 @@ def backtest_by_event(
         "victory_mae_by_position": {
             position: _mae(errors) for position, errors in victory_errors.items()
         },
+        "victory_sample_count_by_position": {
+            position: len(errors) for position, errors in victory_errors.items()
+        },
         "exact_position_victory_mae_by_position": {
             position: _mae(errors) for position, errors in exact_position_errors.items()
         },
@@ -547,3 +576,22 @@ def backtest_by_event(
         },
         "predictions": predictions,
     }
+
+
+def compare_recency_scenarios(
+    records: Iterable[GameRecord],
+    half_lives_days: Sequence[int] = (30, 60, 90),
+    min_prior_events: int = 1,
+) -> dict[str, dict[str, object]]:
+    """Compare current weighting with recent-data half-life alternatives chronologically."""
+    record_list = list(records)
+    scenarios: dict[str, dict[str, object]] = {
+        "actual": backtest_by_event(record_list, min_prior_events, None)
+    }
+    for half_life in half_lives_days:
+        if half_life <= 0:
+            raise ValueError("recency half-life must be positive")
+        scenarios[f"{half_life}_dias"] = backtest_by_event(
+            record_list, min_prior_events, half_life
+        )
+    return scenarios

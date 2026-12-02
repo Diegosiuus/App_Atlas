@@ -15,16 +15,19 @@ from .atlas_income import (
     AVERAGE_DAYS_PER_MONTH,
     RARITIES,
     calculate_income,
+    optimize_purchase_plan,
     recommend_purchase_strategy,
     simulate_purchase,
 )
 from .auth_session import clear_refresh_token, load_refresh_token, store_refresh_token
 from .minigame_model import (
     ACTIVE_GAMES,
+    SPECIAL_GAMES,
     GameRecord,
     TARGET_POSITIONS,
     NORMAL_EVENT_WEEKDAYS,
     expected_regular_game,
+    compare_recency_scenarios,
     infer_event_duration_minutes,
     load_records,
     predict_event,
@@ -66,18 +69,10 @@ def _money(value: float | int) -> str:
 def _picker_selected_date(event_value: object, control_value: object) -> date | None:
     for value in (event_value, control_value):
         if isinstance(value, datetime):
-            if value.tzinfo is not None:
-                return value.astimezone().date()
             return value.date()
         if isinstance(value, date):
             return value
         if isinstance(value, str):
-            if "T" in value:
-                try:
-                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                return parsed.astimezone().date() if parsed.tzinfo else parsed.date()
             try:
                 return date.fromisoformat(value[:10])
             except ValueError:
@@ -111,8 +106,6 @@ def _build_admin_event_payload(
             raise ValueError(f"Completa las monedas del tramo {minimum}–{maximum}.")
         amount = _parse_number(raw_value, f"Monedas del tramo {minimum}–{maximum}", integer=True)
         tiers.append({"position_min": minimum, "position_max": maximum, "coins_awarded": amount})
-    if sum(item["coins_awarded"] for item in tiers) > pool:
-        raise ValueError("La suma de los premios individuales y los tramos no puede superar la bolsa total.")
     return {
         "game": game,
         "event_date": event_date.isoformat(),
@@ -142,6 +135,61 @@ def _build_player_position_payload(position: str) -> dict:
     if rank < 1:
         raise ValueError("El puesto final debe ser igual o superior a 1.")
     return {"final_position": rank, "coins_earned": 0 if rank > 1500 else None}
+
+
+def _build_admin_event_payload_v2(
+    game: str,
+    event_date: date,
+    event_format: str,
+    total_coins: str,
+    top_awards: dict[int, str],
+    tier_values: dict[tuple[int, int], str],
+    event_start_local: str,
+) -> dict:
+    if event_format == "regular_tournament":
+        return _build_admin_event_payload(game, event_date, total_coins, top_awards, tier_values)
+    if event_format != "saturday_global" or event_date.weekday() != 5:
+        raise ValueError("El torneo mundial debe estar asociado a un sábado.")
+    start_text = event_start_local.strip()
+    try:
+        start = datetime.strptime(start_text, "%Y-%m-%d %H:%M")
+    except ValueError as exc:
+        raise ValueError("Introduce la hora local de inicio como AAAA-MM-DD HH:MM.") from exc
+    if (start + timedelta(hours=2)).date() != event_date:
+        raise ValueError("El torneo de 2 h debe terminar en la fecha local del sábado elegido.")
+    tier_texts = [*(top_awards.get(p, "") for p in (1, 2, 3)), *(tier_values.get(b, "") for b in PRIZE_TIERS)]
+    pool_text = total_coins.strip()
+    if not pool_text and not any(value.strip() for value in tier_texts):
+        return {
+            "game": game,
+            "event_date": event_date.isoformat(),
+            "event_format": "saturday_global",
+            "duration_minutes": 120,
+            "event_start_local": start_text,
+            "total_coins": None,
+            "tiers": None,
+        }
+    if not pool_text or not all(value.strip() for value in tier_texts):
+        raise ValueError("Deja bolsa y premios vacíos para registrar el torneo, o completa los ocho premios.")
+    pool = _parse_number(pool_text, "Bolsa total", integer=True)
+    if pool <= 0:
+        raise ValueError("La bolsa total debe ser mayor que cero.")
+    tiers = []
+    for position in (1, 2, 3):
+        amount = _parse_number(top_awards[position], f"Premio del puesto {position}", integer=True)
+        tiers.append({"position_min": position, "position_max": position, "coins_awarded": amount})
+    for bracket in PRIZE_TIERS:
+        amount = _parse_number(tier_values[bracket], f"Premio del tramo {bracket[0]}–{bracket[1]}", integer=True)
+        tiers.append({"position_min": bracket[0], "position_max": bracket[1], "coins_awarded": amount})
+    return {
+        "game": game,
+        "event_date": event_date.isoformat(),
+        "event_format": "saturday_global",
+        "duration_minutes": 120,
+        "event_start_local": start_text,
+        "total_coins": int(pool),
+        "tiers": tiers,
+    }
 
 
 def _approved_game_sessions(records: list[dict]) -> list[dict]:
@@ -213,7 +261,11 @@ def _next_event_date(today: date | None = None) -> date:
     for offset in range(15):
         candidate = start + timedelta(days=offset)
         if candidate.weekday() in NORMAL_EVENT_WEEKDAYS:
-            return candidate
+            try:
+                if expected_regular_game(candidate) in ACTIVE_GAMES:
+                    return candidate
+            except ValueError:
+                continue
     raise RuntimeError("No event date found in the next two weeks")
 
 
@@ -384,6 +436,8 @@ def main(page: ft.Page) -> None:
     session_restore_pending = supabase is not None
     session: dict[str, str] = {}
     saved_game_sessions: list[dict] = []
+    history_page_index = 0
+    history_has_more = False
     data_path = _local_registry_path()
     try:
         records = _load_local_records(data_path)
@@ -403,6 +457,7 @@ def main(page: ft.Page) -> None:
     normal_hours_field = _number_field("Boost normal (h/día)", "22")
     srb_hours_field = _number_field("SRB activo (h/mes)")
     purchase_field = _number_field("Parcelas adicionales")
+    budget_field = _number_field("AB disponibles para invertir ahora")
     income_feedback = ft.Column(spacing=10)
 
     prediction_event_date = _next_event_date()
@@ -426,7 +481,16 @@ def main(page: ft.Page) -> None:
     result_game_field = ft.Dropdown(
         label="Minijuego",
         value=expected_regular_game(result_event_date),
-        options=[ft.DropdownOption(key=game, text=game) for game in sorted(ACTIVE_GAMES)],
+        options=[ft.DropdownOption(key=game, text=game) for game in sorted(SPECIAL_GAMES)],
+        expand=True,
+    )
+    result_format_field = ft.Dropdown(
+        label="Formato",
+        value="regular_tournament",
+        options=[
+            ft.DropdownOption(key="regular_tournament", text="Torneo regular · 12 h"),
+            ft.DropdownOption(key="saturday_global", text="Torneo mundial · 2 h"),
+        ],
         expand=True,
     )
     result_date_field = ft.Button(
@@ -435,6 +499,17 @@ def main(page: ft.Page) -> None:
     result_wins_field = _number_field("Victorias")
     result_position_field = _number_field("Puesto final", "")
     result_losses_field = _number_field("Derrotas (0–10)", "")
+    result_ab_spent_field = ft.Dropdown(
+        label="AB gastados",
+        value="0",
+        options=[
+            ft.DropdownOption(key="0", text="0 AB"),
+            ft.DropdownOption(key="10", text="10 AB"),
+            ft.DropdownOption(key="35", text="10 AB + 25 AB (35 en total)"),
+            ft.DropdownOption(key="85", text="10 AB + 25 AB + 50 AB (85 en total)"),
+        ],
+        expand=True,
+    )
     result_phase_field = ft.Dropdown(
         label="Franja principal (opcional)",
         value=None,
@@ -474,6 +549,9 @@ def main(page: ft.Page) -> None:
     prediction_date_feedback = ft.Text(size=12, color=RED)
     result_date_feedback = ft.Text(size=12, color=RED)
     result_history = ft.Column(spacing=6)
+    history_page_label = ft.Text("Página 1", size=12, color=MUTED)
+    history_previous_button = ft.Button("Anterior", disabled=True)
+    history_next_button = ft.Button("Siguiente", disabled=True)
     username_field = ft.TextField(label="Nombre de usuario")
     email_field = ft.TextField(label="Correo electrónico", keyboard_type=ft.KeyboardType.EMAIL)
     password_field = ft.TextField(label="Contraseña", password=True, can_reveal_password=True)
@@ -502,31 +580,62 @@ def main(page: ft.Page) -> None:
     save_profile_button = ft.Button("Guardar perfil", icon=ft.Icons.SAVE, disabled=True)
     sign_out_button = ft.Button("Cerrar sesión", icon=ft.Icons.LOGOUT, disabled=True)
     account_identity = ft.Text(size=13, color=MUTED)
+    ranking_consent = ft.Checkbox(
+        label="Quiero participar y compartir mi nickname, parcelas totales y AB netos del mes.",
+        value=False,
+    )
+    ranking_consent_feedback = ft.Text(size=12, color=MUTED)
+    save_ranking_consent_button = ft.Button(
+        "Guardar preferencia del ranking", icon=ft.Icons.SAVE, disabled=True
+    )
+    coin_summary_view = ft.Column(spacing=6)
+    coin_summary_feedback = ft.Text(size=12, color=MUTED)
+    ranking_feedback = ft.Text("Inicia sesión para ver el ranking.", size=13, color=MUTED)
+    ranking_rows_view = ft.Column(spacing=8)
+    ranking_metric = "parcels"
+    ranking_poll_future = None
+    ranking_metric_label = ft.Text("Top de parcelas", size=15, weight=ft.FontWeight.BOLD, color=INK)
     auth_view: ft.Container
     auth_root: ft.SafeArea
     app_root: ft.SafeArea
     admin_nav_button: ft.Button
     admin_feedback = ft.Text(size=12, color=MUTED)
+    model_eval_feedback = ft.Column(spacing=6)
     pending_results_view = ft.Column(spacing=10)
     known_pending_results: dict[int, tuple] | None = None
     admin_poll_future = None
     admin_event_date = _previous_event_date()
+    admin_format_field = ft.Dropdown(
+        label="Formato del evento",
+        value="regular_tournament",
+        options=[
+            ft.DropdownOption(key="regular_tournament", text="Regular · 12 h"),
+            ft.DropdownOption(key="saturday_global", text="Mundial del sábado · 2 h"),
+        ],
+        expand=True,
+    )
     admin_game_field = ft.Dropdown(
         label="Minijuego", value=expected_regular_game(admin_event_date),
-        options=[ft.DropdownOption(key=game, text=game) for game in sorted(ACTIVE_GAMES)],
+        options=[ft.DropdownOption(key=game, text=game) for game in sorted(SPECIAL_GAMES)],
         expand=True,
+    )
+    admin_event_start_field = ft.TextField(
+        label="Inicio local (AAAA-MM-DD HH:MM; Europe/Madrid)",
+        hint_text="Ej.: 2026-12-04 23:30",
+        expand=True,
+        visible=False,
     )
     admin_event_exists: bool | None = False
     admin_event_date_button = ft.Button(
         admin_event_date.strftime("%d/%m/%Y"), icon=ft.Icons.CALENDAR_MONTH
     )
-    admin_total_coins_field = _number_field("Bolsa total del evento", "")
+    admin_total_coins_field = _number_field("Bolsa total acumulada del evento", "")
     admin_top_award_fields = {
         position: _number_field(f"Premio individual · puesto {position}", "")
         for position in (1, 2, 3)
     }
     admin_tier_fields = {
-        bracket: _number_field(f"Monedas agregadas · puestos {bracket[0]}–{bracket[1]}", "")
+        bracket: _number_field(f"Premio individual · puestos {bracket[0]}–{bracket[1]}", "")
         for bracket in PRIZE_TIERS
     }
     admin_observation_position = _number_field("Puesto límite (25, 50, 100, 500 o 1500)", "")
@@ -553,7 +662,7 @@ def main(page: ft.Page) -> None:
     admin_event_date_picker = ft.DatePicker(
         value=admin_event_date,
         first_date=date(2020, 1, 1),
-        last_date=date.today(),
+        last_date=date.today() + timedelta(days=365),
         locale=ft.Locale("es", "ES"),
         help_text="Elige la fecha del evento",
         cancel_text="Cancelar",
@@ -570,7 +679,12 @@ def main(page: ft.Page) -> None:
         try:
             if for_result and selected > date.today():
                 raise ValueError("La fecha de la partida no puede estar en el futuro.")
-            expected_game = expected_regular_game(selected)
+            if for_result and result_format_field.value == "saturday_global":
+                if selected.weekday() != 5:
+                    raise ValueError("Los torneos mundiales se agrupan por el sábado en hora española.")
+                expected_game = game
+            else:
+                expected_game = expected_regular_game(selected)
         except ValueError as exc:
             feedback.value = str(exc)
             page.update()
@@ -593,6 +707,15 @@ def main(page: ft.Page) -> None:
         event_date = result_event_date if for_result else prediction_event_date
         feedback = result_date_feedback if for_result else prediction_date_feedback
         try:
+            if for_result and result_format_field.value == "saturday_global":
+                if event_date.weekday() != 5:
+                    raise ValueError("El torneo mundial debe estar asociado a un sábado.")
+                if game not in SPECIAL_GAMES:
+                    raise ValueError("Elige un juego válido para el torneo especial.")
+                feedback.value = "El horario debe estar registrado por Admin para poder guardar el resultado."
+                feedback.color = AMBER
+                page.update()
+                return
             infer_event_duration_minutes(event_date, game)
             feedback.value = ""
             feedback.color = MUTED
@@ -606,19 +729,34 @@ def main(page: ft.Page) -> None:
     game_field.on_change = lambda e: validate_selected_game(e, for_result=False)
     result_game_field.on_change = lambda e: validate_selected_game(e, for_result=True)
 
+    def result_format_changed(e: ft.Event[ft.Dropdown]) -> None:
+        regular = result_format_field.value == "regular_tournament"
+        result_phase_field.visible = regular
+        if not regular:
+            result_phase_field.value = None
+        validate_selected_game(e, for_result=True)
+
+    result_format_field.on_change = result_format_changed
+
     async def update_admin_event_date(e: ft.Event[ft.DatePicker]) -> None:
         nonlocal admin_event_date
         selected = _picker_selected_date(e.data, e.control.value)
         if selected is None:
             return
         try:
-            expected_regular_game(selected)
+            if admin_format_field.value == "saturday_global":
+                if selected.weekday() != 5:
+                    raise ValueError("Selecciona el sábado de competición.")
+            else:
+                expected_regular_game(selected)
         except ValueError as exc:
             admin_feedback.value = str(exc)
             admin_feedback.color = RED
         else:
             admin_event_date = selected
             admin_event_date_button.content = selected.strftime("%d/%m/%Y")
+            if admin_format_field.value == "regular_tournament":
+                admin_game_field.value = expected_regular_game(selected)
             admin_feedback.value = ""
             admin_feedback.color = MUTED
             await load_admin_event_data()
@@ -629,7 +767,11 @@ def main(page: ft.Page) -> None:
     async def admin_game_changed(e: ft.Event[ft.Dropdown]) -> None:
         game = admin_game_field.value or "Racer"
         try:
-            infer_event_duration_minutes(admin_event_date, game)
+            if admin_format_field.value == "saturday_global":
+                if admin_event_date.weekday() != 5 or game not in SPECIAL_GAMES:
+                    raise ValueError("El torneo mundial requiere un juego y fecha de sábado válidos.")
+            else:
+                infer_event_duration_minutes(admin_event_date, game)
         except ValueError as exc:
             admin_feedback.value = str(exc)
             admin_feedback.color = RED
@@ -639,6 +781,29 @@ def main(page: ft.Page) -> None:
         page.update()
 
     admin_game_field.on_change = admin_game_changed
+
+    async def admin_format_changed(e: ft.Event[ft.Dropdown]) -> None:
+        admin_event_start_field.visible = admin_format_field.value == "saturday_global"
+        if admin_format_field.value == "saturday_global":
+            admin_game_field.value = "Racer"
+            if admin_event_date.weekday() != 5:
+                admin_feedback.value = "Elige la fecha de sábado del torneo mundial."
+                admin_feedback.color = AMBER
+            else:
+                admin_feedback.value = "Registra el horario y, si aún no se conocen, deja bolsa y premios vacíos."
+                admin_feedback.color = MUTED
+        else:
+            try:
+                admin_game_field.value = expected_regular_game(admin_event_date)
+                admin_feedback.value = ""
+                admin_feedback.color = MUTED
+            except ValueError as exc:
+                admin_feedback.value = str(exc)
+                admin_feedback.color = RED
+        await load_admin_event_data()
+        page.update()
+
+    admin_format_field.on_change = admin_format_changed
 
     def open_prediction_calendar(e: ft.Event[ft.Button]) -> None:
         prediction_date_picker.value = prediction_event_date
@@ -691,6 +856,7 @@ def main(page: ft.Page) -> None:
         badge_field.value = str(profile["badge_count"])
         normal_hours_field.value = str(profile["normal_boost_hours_per_day"])
         srb_hours_field.value = str(profile["srb_boost_hours_per_month"])
+        ranking_consent.value = bool(profile.get("ranking_opt_in", False))
 
     async def refresh_training_records() -> bool:
         try:
@@ -715,6 +881,7 @@ def main(page: ft.Page) -> None:
             return False
 
     async def establish_session(response: dict, email_hint: str = "") -> None:
+        nonlocal history_page_index, history_has_more
         access_token = response.get("access_token")
         refresh_token = response.get("refresh_token")
         user = response.get("user") or {}
@@ -762,11 +929,14 @@ def main(page: ft.Page) -> None:
             fill_profile(saved_profile)
 
         try:
-            saved_game_sessions[:] = await asyncio.to_thread(
-                supabase.get_game_sessions, user_id, access_token
+            history_page_index = 0
+            loaded_history = await asyncio.to_thread(
+                supabase.get_game_sessions_page, 11, 0, access_token
             )
+            history_has_more = len(loaded_history) > 10
+            saved_game_sessions[:] = loaded_history[:10]
             render_game_history()
-            result_feedback.value = f"{len(saved_game_sessions)} resultados guardados en tu cuenta."
+            result_feedback.value = "Tus partidas aprobadas se muestran de diez en diez."
         except SupabaseError as exc:
             saved_game_sessions.clear()
             render_game_history()
@@ -786,8 +956,10 @@ def main(page: ft.Page) -> None:
         sign_out_button.disabled = False
         save_game_result_button.disabled = False
         send_support_ticket_button.disabled = False
+        save_ranking_consent_button.disabled = False
         page.clean()
         page.add(app_root)
+        await refresh_coin_summary()
         if session["is_admin"] == "true":
             await load_admin_event_data()
             await reload_pending_results(notify_new=True)
@@ -929,6 +1101,7 @@ def main(page: ft.Page) -> None:
         sign_out_button.disabled = True
         save_game_result_button.disabled = True
         send_support_ticket_button.disabled = True
+        save_ranking_consent_button.disabled = True
         result_feedback.value = "Inicia sesión para guardar resultados."
         account_feedback.value = "Sesión cerrada en este dispositivo."
         email_field.value = ""
@@ -961,33 +1134,37 @@ def main(page: ft.Page) -> None:
                 ft.Text("Inicia sesión para consultar tus partidas guardadas.", size=12, color=MUTED)
             )
             return
-        visible_sessions = _approved_game_sessions(saved_game_sessions)
+        # The history RPC already filters to this authenticated user's approved sessions.
+        visible_sessions = saved_game_sessions
         if not visible_sessions:
             result_history.controls.append(
                 ft.Text("Aún no hay partidas aprobadas para mostrar.", size=12, color=MUTED)
             )
             return
-        for record in visible_sessions[:20]:
+        for record in visible_sessions:
             position = (
                 f" · puesto {record['final_position']}"
                 if record.get("final_position") is not None
                 else ""
             )
-            archived_note = " · histórico archivado" if record.get("review_status") == "archived" else ""
-            coins_earned = record.get("coins_earned")
-            coins_note = f" · {coins_earned} monedas" if coins_earned is not None else ""
+            net_ab = record.get("net_ab")
+            net_note = (
+                " · premio pendiente de cargar"
+                if record.get("prize_pending")
+                else f" · {net_ab} AB netos" if net_ab is not None else " · AB netos no disponibles"
+            )
+            local_start = record.get("event_start_local")
+            time_note = f" · {str(local_start)[11:16]}" if local_start else ""
             result_history.controls.append(
                 ft.Row(
                     controls=[
                         ft.Text(
-                            f"{record['event_date']} · {record['game']}",
+                            f"{record['event_date']}{time_note} · {record['game']}",
                             color=INK,
                             expand=True,
                         ),
                         ft.Text(
-                            f"{record['victories']} victorias · "
-                            f"{record.get('losses') if record.get('losses') is not None else 'derrotas N/D'} "
-                            f"derrotas{position}{coins_note}{archived_note}",
+                            f"{record['victories']} victorias{position}{net_note}",
                             color=MUTED,
                             size=12,
                         ),
@@ -995,24 +1172,43 @@ def main(page: ft.Page) -> None:
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 )
             )
+        history_page_label.value = f"Página {history_page_index + 1}"
+        history_previous_button.disabled = history_page_index == 0
+        history_next_button.disabled = not history_has_more
 
     async def refresh_game_history() -> None:
+        nonlocal history_has_more
         if not session or supabase is None:
             render_game_history()
             return
         try:
-            saved_game_sessions[:] = await asyncio.to_thread(
-                supabase.get_game_sessions,
-                session["user_id"],
+            loaded = await asyncio.to_thread(
+                supabase.get_game_sessions_page,
+                11,
+                history_page_index * 10,
                 session["access_token"],
             )
+            history_has_more = len(loaded) > 10
+            saved_game_sessions[:] = loaded[:10]
         except SupabaseError as exc:
             result_feedback.value = f"No se pudo actualizar el historial: {exc}"
             result_feedback.color = RED
         render_game_history()
         page.update()
 
+    async def change_history_page(delta: int) -> None:
+        nonlocal history_page_index
+        new_index = history_page_index + delta
+        if new_index < 0 or (delta > 0 and not history_has_more):
+            return
+        history_page_index = new_index
+        await refresh_game_history()
+
+    history_previous_button.on_click = lambda e: page.run_task(change_history_page, -1)
+    history_next_button.on_click = lambda e: page.run_task(change_history_page, 1)
+
     async def save_game_result(e: ft.Event[ft.Button]) -> None:
+        nonlocal history_page_index
         if supabase is None or not session:
             result_feedback.value = "Inicia sesión antes de guardar una partida."
             page.update()
@@ -1022,7 +1218,21 @@ def main(page: ft.Page) -> None:
             event_date = result_event_date
             if event_date > date.today():
                 raise ValueError("La fecha no puede estar en el futuro.")
-            duration_minutes = infer_event_duration_minutes(event_date, game)
+            event_id = None
+            if result_format_field.value == "regular_tournament":
+                infer_event_duration_minutes(event_date, game)
+            else:
+                if event_date.weekday() != 5:
+                    raise ValueError("Los torneos mundiales se agrupan por sábado.")
+                scheduled = await asyncio.to_thread(
+                    supabase.get_event_schedule,
+                    game,
+                    event_date.isoformat(),
+                    session["access_token"],
+                )
+                if not scheduled or scheduled.get("event_format") != "saturday_global":
+                    raise ValueError("Ese torneo mundial aún no está registrado por Admin.")
+                event_id = int(scheduled["id"])
             if not (result_wins_field.value or "").strip():
                 raise ValueError("Indica cuántas victorias conseguiste.")
             victories = _parse_number(result_wins_field.value or "", "Victorias", integer=True)
@@ -1030,6 +1240,21 @@ def main(page: ft.Page) -> None:
             losses = _parse_number(raw_losses, "Derrotas", integer=True) if raw_losses else None
             if losses is not None and not 0 <= losses <= 10:
                 raise ValueError("Las derrotas deben estar entre 0 y 10.")
+            ab_spent = int(result_ab_spent_field.value or "0")
+            if ab_spent and losses is None:
+                raise ValueError("Indica las derrotas para registrar AB gastados.")
+            minimum_spend_by_losses = {8: 10, 9: 35, 10: 85}
+            required_spend = max(
+                (amount for threshold, amount in minimum_spend_by_losses.items()
+                 if losses is not None and losses >= threshold),
+                default=0,
+            )
+            minimum_losses_by_spend = {10: 7, 35: 8, 85: 9}
+            required_losses = minimum_losses_by_spend.get(ab_spent, 0)
+            if ab_spent < required_spend or (ab_spent and losses < required_losses):
+                raise ValueError(
+                    "Derrotas y AB gastados no coinciden con las continuaciones del torneo."
+                )
             position_payload = _build_player_position_payload(result_position_field.value or "")
             position = position_payload["final_position"]
             record = {
@@ -1040,6 +1265,8 @@ def main(page: ft.Page) -> None:
                 **position_payload,
                 "losses": losses,
                 "activity_phase": result_phase_field.value or None,
+                "ab_spent": ab_spent,
+                "event_id": event_id,
             }
             existed = await asyncio.to_thread(
                 supabase.game_session_exists,
@@ -1056,6 +1283,7 @@ def main(page: ft.Page) -> None:
             result_wins_field.value = ""
             result_position_field.value = ""
             result_losses_field.value = ""
+            result_ab_spent_field.value = "0"
             result_phase_field.value = None
             result_feedback.value = (
                 "Resultado actualizado y enviado para revisión."
@@ -1064,11 +1292,8 @@ def main(page: ft.Page) -> None:
             )
             result_feedback.color = TEAL
             try:
-                saved_game_sessions[:] = await asyncio.to_thread(
-                    supabase.get_game_sessions,
-                    session["user_id"],
-                    session["access_token"],
-                )
+                history_page_index = 0
+                await refresh_game_history()
                 render_game_history()
             except SupabaseError as exc:
                 result_feedback.value += f" No se pudo actualizar el historial: {exc}"
@@ -1095,11 +1320,21 @@ def main(page: ft.Page) -> None:
             normal_hours = _parse_number(normal_hours_field.value or "0", "Boost normal")
             srb_hours = _parse_number(srb_hours_field.value or "0", "SRB activo")
             additions = _parse_number(purchase_field.value or "0", "Parcelas adicionales", integer=True)
+            budget = _parse_number(budget_field.value or "0", "AB disponibles", integer=True)
+            if budget > 100_000:
+                raise ValueError("El presupuesto máximo para esta estimación es 100.000 AB.")
 
             income = calculate_income(
                 parcel_counts,
                 int(badges),
                 AVERAGE_DAYS_PER_MONTH,
+                float(normal_hours),
+                float(srb_hours),
+            )
+            daily_income = calculate_income(
+                parcel_counts,
+                int(badges),
+                1,
                 float(normal_hours),
                 float(srb_hours),
             )
@@ -1109,6 +1344,12 @@ def main(page: ft.Page) -> None:
                         controls=[
                             ft.Text("Ingreso bruto mensual estimado", size=13, color=MUTED),
                             ft.Text(_money(income["gross_usd"]), size=30, weight=ft.FontWeight.BOLD, color=TEAL),
+                            ft.Text(f"Ingreso diario estimado: {_money(daily_income['gross_usd'])}", size=14, color=INK),
+                            ft.Text(
+                                "Promedio diario; las horas SRB del mes se prorratean entre los días.",
+                                size=12,
+                                color=MUTED,
+                            ),
                             ft.Text(
                                 f"{income['parcel_count']} parcelas · boost normal x{income['normal_boost_multiplier']} · insignias +{income['badge_bonus_percent']}%",
                                 size=13,
@@ -1145,6 +1386,14 @@ def main(page: ft.Page) -> None:
                     float(normal_hours),
                     float(srb_hours),
                 )
+                daily_purchase = simulate_purchase(
+                    parcel_counts,
+                    int(additions),
+                    int(badges),
+                    1,
+                    float(normal_hours),
+                    float(srb_hours),
+                )
                 income_feedback.controls.append(
                     _panel(
                         ft.Column(
@@ -1152,6 +1401,8 @@ def main(page: ft.Page) -> None:
                                 _section_heading(f"Con {int(additions)} parcelas más"),
                                 _metric_row("Nuevo ingreso mensual", _money(purchase["after_purchase"]["gross_usd"])),
                                 _metric_row("Variación", f"+{_money(purchase['delta_usd'])} ({purchase['delta_percent']:.1f}%)"),
+                                _metric_row("Nuevo ingreso diario", _money(daily_purchase["after_purchase"]["gross_usd"])),
+                                _metric_row("Variación diaria", f"+{_money(daily_purchase['delta_usd'])}"),
                                 ft.Text("Parcelas nuevas estimadas con rareza promedio.", size=12, color=MUTED),
                             ],
                             spacing=8,
@@ -1182,6 +1433,54 @@ def main(page: ft.Page) -> None:
                                 _section_heading("Estrategia por tramos"),
                                 ft.Text(message, color=INK),
                                 ft.Text(str(advice.get("message", "")), size=12, color=MUTED),
+                            ],
+                            spacing=8,
+                        )
+                    )
+                )
+
+            if budget > 0:
+                plan = optimize_purchase_plan(
+                    parcel_counts,
+                    int(badges),
+                    int(budget),
+                    AVERAGE_DAYS_PER_MONTH,
+                    float(normal_hours),
+                    float(srb_hours),
+                )
+                daily_plan = optimize_purchase_plan(
+                    parcel_counts,
+                    int(badges),
+                    int(budget),
+                    1,
+                    float(normal_hours),
+                    float(srb_hours),
+                )
+                purchases = []
+                if plan["additional_parcels"]:
+                    purchases.append(f"{plan['additional_parcels']} parcelas")
+                if plan["additional_badges"]:
+                    purchases.append(f"{plan['additional_badges']} insignias")
+                purchase_label = " + ".join(purchases) if purchases else "guardar los AB"
+                after = plan["after"]
+                before = plan["before"]
+                income_feedback.controls.append(
+                    _panel(
+                        ft.Column(
+                            controls=[
+                                _section_heading("Plan de compra con tu presupuesto"),
+                                ft.Text(f"Opción estimada: {purchase_label}.", color=INK),
+                                _metric_row("AB invertidos", f"{plan['cost_ab']} AB"),
+                                _metric_row("AB restantes", f"{plan['remaining_ab']} AB"),
+                                _metric_row("Ingreso mensual actual", _money(before["gross_usd"])),
+                                _metric_row("Ingreso mensual estimado", _money(after["gross_usd"])),
+                                _metric_row("Variación estimada", f"+{_money(plan['delta_usd'])} ({plan['delta_percent']:.1f}%)"),
+                                _metric_row("Ingreso diario estimado", _money(daily_plan["after"]["gross_usd"])),
+                                ft.Text(
+                                    "Estimación de ingreso bruto estable; usa rareza promedio para las parcelas nuevas. No estima el tiempo de ahorro.",
+                                    size=12,
+                                    color=MUTED,
+                                ),
                             ],
                             spacing=8,
                         )
@@ -1291,6 +1590,12 @@ def main(page: ft.Page) -> None:
                 color=MUTED,
             ),
             purchase_field,
+            ft.Text(
+                "Indica los AB que quieres invertir ahora. Se comparan parcelas, insignias y combinaciones; este importe no se guarda.",
+                size=12,
+                color=MUTED,
+            ),
+            budget_field,
             ft.Button("Calcular ingresos", icon=ft.Icons.CALCULATE, on_click=income_result),
             save_profile_button,
             profile_feedback,
@@ -1315,6 +1620,235 @@ def main(page: ft.Page) -> None:
         expand=True,
     )
 
+    support_panel = ft.Column(
+        controls=[
+            support_category_field,
+            support_subject_field,
+            support_message_field,
+            support_contact_email_field,
+            send_support_ticket_button,
+            support_feedback,
+        ],
+        spacing=10,
+        visible=False,
+    )
+    coins_panel = ft.Column(
+        controls=[coin_summary_feedback, coin_summary_view],
+        spacing=8,
+        visible=False,
+    )
+
+    async def refresh_coin_summary() -> None:
+        if not session or supabase is None:
+            return
+        try:
+            rows = await asyncio.to_thread(
+                supabase.get_my_coin_summary, session["access_token"]
+            )
+            def summary_order(item: dict) -> tuple[int, int]:
+                label = str(item.get("period_label") or "")
+                if label.startswith("Acumulado"):
+                    return (0, 0)
+                if "curso" in label.casefold():
+                    return (1, 0)
+                period = item.get("period_start")
+                return (2, -date.fromisoformat(str(period)).toordinal()) if period else (3, 0)
+
+            rows = sorted(rows, key=summary_order)
+            coin_summary_view.controls.clear()
+            for item in rows:
+                label = str(item.get("period_label") or "")
+                if "curso" in label.casefold():
+                    label = "Acumulado del año en curso"
+                if item.get("period_start"):
+                    month = date.fromisoformat(str(item["period_start"]))
+                    month_name = (
+                        "enero", "febrero", "marzo", "abril", "mayo", "junio",
+                        "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+                    )[month.month - 1]
+                    label = f"{month_name.capitalize()} {month.year}"
+                value = item.get("net_ab") or 0
+                coin_summary_view.controls.append(
+                    _panel(
+                        ft.Row(
+                            controls=[
+                                ft.Text(label, color=INK, expand=True),
+                                ft.Text(f"{value:+,} AB" if value else "0 AB", color=TEAL, weight=ft.FontWeight.BOLD),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        )
+                    )
+                )
+                if int(item.get("pending_results") or 0):
+                    coin_summary_view.controls.append(
+                        ft.Text(
+                            f"{item['pending_results']} resultado(s) aprobado(s) aún sin premio cargado.",
+                            size=12,
+                            color=AMBER,
+                        )
+                    )
+            coin_summary_feedback.value = "AB netos de partidas aprobadas."
+            coin_summary_feedback.color = MUTED
+        except SupabaseError as exc:
+            coin_summary_feedback.value = f"No se pudieron cargar tus AB: {exc}"
+            coin_summary_feedback.color = RED
+        page.update()
+
+    async def save_ranking_consent(e: ft.Event[ft.Button]) -> None:
+        if not session or supabase is None:
+            return
+        try:
+            await asyncio.to_thread(
+                supabase.set_ranking_consent,
+                bool(ranking_consent.value),
+                session["access_token"],
+            )
+            ranking_consent_feedback.value = (
+                "Has activado tu participación en el ranking."
+                if ranking_consent.value
+                else "Tu participación en el ranking está desactivada."
+            )
+            ranking_consent_feedback.color = TEAL
+            await load_ranking()
+        except SupabaseError as exc:
+            ranking_consent_feedback.value = str(exc)
+            ranking_consent_feedback.color = RED
+        page.update()
+
+    save_ranking_consent_button.on_click = save_ranking_consent
+
+    async def load_ranking() -> None:
+        if not session or supabase is None:
+            return
+        try:
+            rows = await asyncio.to_thread(
+                supabase.get_public_leaderboard,
+                ranking_metric,
+                session["access_token"],
+            )
+            ranking_rows_view.controls.clear()
+            ranking_metric_label.value = (
+                "Top de parcelas" if ranking_metric == "parcels" else "AB netos del mes"
+            )
+            if not rows:
+                ranking_rows_view.controls.append(
+                    ft.Text("Aún no hay participantes que hayan dado su consentimiento.", color=MUTED)
+                )
+            podium = rows[:3]
+            podium_colors = ("#F6D365", "#DCE5E2", "#E6B17E")
+            for place, entry in enumerate(podium, start=1):
+                metric_value = (
+                    f"{entry['parcel_count']:,} parcelas"
+                    if ranking_metric == "parcels"
+                    else f"{entry['net_ab']:+,} AB" if entry['net_ab'] else "0 AB"
+                )
+                note = " · parcial: faltan premios" if ranking_metric == "monthly_ab" and entry.get("incomplete") else ""
+                ranking_rows_view.controls.append(
+                    _panel(
+                        ft.Row(
+                            controls=[
+                                ft.Text(f"{place}º", size=22, weight=ft.FontWeight.BOLD, color=INK),
+                                ft.Text(str(entry["username"]), expand=True, weight=ft.FontWeight.BOLD, color=INK),
+                                ft.Text(metric_value + note, color=INK, size=13),
+                            ],
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        )
+                    )
+                )
+                ranking_rows_view.controls[-1].bgcolor = podium_colors[place - 1]
+            ranking_rest_view.controls.clear()
+            for place, entry in enumerate(rows[3:], start=4):
+                metric_value = (
+                    f"{entry['parcel_count']:,} parcelas"
+                    if ranking_metric == "parcels"
+                    else f"{entry['net_ab']:+,} AB" if entry['net_ab'] else "0 AB"
+                )
+                if ranking_metric == "monthly_ab" and entry.get("incomplete"):
+                    metric_value += " · parcial"
+                ranking_rest_view.controls.append(
+                    _panel(ft.Row(
+                        controls=[ft.Text(f"{place}.", width=38), ft.Text(str(entry["username"]), expand=True), ft.Text(metric_value)],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ))
+                )
+            ranking_rest_button.visible = bool(rows[3:])
+            ranking_feedback.value = "Actualizado ahora. Los AB reflejan el mes natural en España."
+            ranking_feedback.color = MUTED
+        except SupabaseError as exc:
+            ranking_feedback.value = f"No se pudo cargar el ranking: {exc}"
+            ranking_feedback.color = RED
+        page.update()
+
+    def start_ranking_refresh() -> None:
+        nonlocal ranking_poll_future
+        if ranking_poll_future is None or ranking_poll_future.done():
+            ranking_poll_future = page.run_task(ranking_poll_loop)
+
+    async def ranking_poll_loop() -> None:
+        nonlocal ranking_poll_future
+        try:
+            while session and ranking_view.visible:
+                await asyncio.sleep(60)
+                if session and ranking_view.visible:
+                    await load_ranking()
+        finally:
+            ranking_poll_future = None
+
+    def choose_ranking_metric(metric: str) -> Callable[[ft.Event[ft.Button]], None]:
+        def handler(e: ft.Event[ft.Button]) -> None:
+            nonlocal ranking_metric
+            ranking_metric = metric
+            page.run_task(load_ranking)
+        return handler
+
+    def toggle_account_panel(panel: ft.Column, other: ft.Column, loader=None) -> Callable[[ft.Event[ft.Button]], None]:
+        def handler(e: ft.Event[ft.Button]) -> None:
+            panel.visible = not panel.visible
+            if panel.visible:
+                other.visible = False
+            if panel.visible and loader:
+                page.run_task(loader)
+            page.update()
+        return handler
+
+    coin_menu_button = ft.Button(
+        "Monedas ganadas", icon=ft.Icons.PAID,
+        on_click=toggle_account_panel(coins_panel, support_panel, refresh_coin_summary),
+        expand=True,
+    )
+    support_menu_button = ft.Button(
+        "Soporte y sugerencias", icon=ft.Icons.SUPPORT_AGENT,
+        on_click=toggle_account_panel(support_panel, coins_panel),
+        expand=True,
+    )
+    ranking_rest_view = ft.Column(spacing=6, visible=False)
+    ranking_rest_button = ft.Button("Mostrar el resto de la clasificación", visible=False)
+    ranking_rest_button.on_click = lambda e: (
+        setattr(ranking_rest_view, "visible", not ranking_rest_view.visible), page.update()
+    )
+
+    ranking_view = ft.Column(
+        controls=[
+            _section_heading("Ranking", "Participación voluntaria; muestra nickname, parcelas totales o AB netos del mes."),
+            ft.Row(
+                controls=[
+                    ft.Button("Parcelas", on_click=choose_ranking_metric("parcels"), expand=True),
+                    ft.Button("AB netos", on_click=choose_ranking_metric("monthly_ab"), expand=True),
+                    ft.Button("Actualizar", icon=ft.Icons.REFRESH, on_click=lambda e: page.run_task(load_ranking)),
+                ],
+                spacing=8,
+            ),
+            ranking_metric_label,
+            ranking_feedback,
+            ranking_rows_view,
+            ranking_rest_button,
+            ranking_rest_view,
+        ],
+        spacing=10,
+        scroll=ft.ScrollMode.AUTO,
+        expand=True,
+    )
+
     account_view = ft.Column(
         controls=[
             _section_heading("Mi cuenta", "Tu perfil personal"),
@@ -1326,13 +1860,18 @@ def main(page: ft.Page) -> None:
                 size=12,
                 color=MUTED,
             ),
-            _section_heading("Soporte y sugerencias"),
-            support_category_field,
-            support_subject_field,
-            support_message_field,
-            support_contact_email_field,
-            send_support_ticket_button,
-            support_feedback,
+            ft.Row([coin_menu_button, support_menu_button], spacing=8),
+            coins_panel,
+            support_panel,
+            _section_heading("Participación en el ranking"),
+            ft.Text(
+                "Si lo activas, se mostrarán tu nickname, parcelas totales y AB netos del mes. Puedes retirarlo cuando quieras.",
+                size=12,
+                color=MUTED,
+            ),
+            ranking_consent,
+            save_ranking_consent_button,
+            ranking_consent_feedback,
         ],
         spacing=12,
         scroll=ft.ScrollMode.AUTO,
@@ -1344,6 +1883,7 @@ def main(page: ft.Page) -> None:
         controls=[
             _section_heading("Resultados", "Guarda y consulta tus partidas"),
             result_feedback,
+            result_format_field,
             ft.Row(
                 controls=[
                     result_game_field,
@@ -1354,10 +1894,15 @@ def main(page: ft.Page) -> None:
             ),
             result_date_feedback,
             ft.Row(controls=[result_wins_field, result_position_field], spacing=10),
-            ft.Row(controls=[result_losses_field, result_phase_field], spacing=10),
+            ft.Row(controls=[result_losses_field, result_ab_spent_field], spacing=10),
+            result_phase_field,
             save_game_result_button,
             _section_heading("Mis partidas"),
             result_history,
+            ft.Row(
+                controls=[history_previous_button, history_page_label, history_next_button],
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
         ],
         spacing=12,
         scroll=ft.ScrollMode.AUTO,
@@ -1537,16 +2082,20 @@ def main(page: ft.Page) -> None:
             *admin_tier_fields.values(),
         ):
             field.value = ""
+        admin_event_start_field.value = ""
         try:
             event = await asyncio.to_thread(
                 supabase.get_admin_event_data,
+                admin_game_field.value or "Racer",
                 admin_event_date.isoformat(),
+                admin_format_field.value or "regular_tournament",
                 session["access_token"],
             )
-            if event and event.get("event_format") == "regular_tournament" and not event.get("archived"):
+            if event and not event.get("archived"):
                 admin_event_exists = True
                 admin_game_field.value = event["game"]
-                admin_total_coins_field.value = str(event["total_coins"])
+                admin_total_coins_field.value = str(event["total_coins"] or "")
+                admin_event_start_field.value = str(event.get("event_start_local") or "").replace("T", " ")[:16]
                 loaded_top_positions: set[int] = set()
                 for tier in event.get("tiers", []):
                     bracket = (int(tier["position_min"]), int(tier["position_max"]))
@@ -1555,15 +2104,23 @@ def main(page: ft.Page) -> None:
                         loaded_top_positions.add(bracket[0])
                     elif bracket in admin_tier_fields:
                         admin_tier_fields[bracket].value = str(tier["coins_awarded"])
-                missing_top_positions = set(admin_top_award_fields) - loaded_top_positions
-                admin_feedback.value = (
-                    "Evento existente cargado; completa los premios que faltan del top 1–3."
-                    if missing_top_positions
-                    else "Datos existentes del evento cargados."
-                )
+                if event.get("event_format") == "saturday_global" and not event.get("total_coins"):
+                    admin_feedback.value = "Horario existente cargado; añade la bolsa y los ocho premios cuando estén disponibles."
+                else:
+                    missing_top_positions = set(admin_top_award_fields) - loaded_top_positions
+                    admin_feedback.value = (
+                        "Evento existente cargado; completa los premios que faltan del top 1–3."
+                        if missing_top_positions
+                        else "Datos existentes del evento cargados."
+                    )
             else:
-                admin_game_field.value = expected_regular_game(admin_event_date)
-                admin_feedback.value = "Evento nuevo."
+                if admin_format_field.value == "regular_tournament":
+                    admin_game_field.value = expected_regular_game(admin_event_date)
+                admin_feedback.value = (
+                    "Evento mundial nuevo. Registra el inicio local; puedes dejar bolsa y premios vacíos."
+                    if admin_format_field.value == "saturday_global"
+                    else "Evento regular nuevo."
+                )
             admin_feedback.color = MUTED
         except (SupabaseError, KeyError, TypeError, ValueError) as exc:
             admin_event_exists = None
@@ -1577,12 +2134,14 @@ def main(page: ft.Page) -> None:
             return
         try:
             event_previously_exists = admin_event_exists
-            payload = _build_admin_event_payload(
+            payload = _build_admin_event_payload_v2(
                 admin_game_field.value or "Racer",
                 admin_event_date,
+                admin_format_field.value or "regular_tournament",
                 admin_total_coins_field.value or "",
                 {position: field.value or "" for position, field in admin_top_award_fields.items()},
                 {bracket: field.value or "" for bracket, field in admin_tier_fields.items()},
+                admin_event_start_field.value or "",
             )
             await asyncio.to_thread(
                 supabase.save_admin_event_data, payload, session["access_token"]
@@ -1629,6 +2188,59 @@ def main(page: ft.Page) -> None:
     async def refresh_admin(e: ft.Event[ft.Button]) -> None:
         await reload_pending_results()
 
+    async def evaluate_model_weights(e: ft.Event[ft.Button]) -> None:
+        model_eval_feedback.controls.clear()
+        if not session or session.get("is_admin") != "true":
+            return
+        loaded = await refresh_training_records()
+        if not loaded:
+            model_eval_feedback.controls.append(
+                ft.Text("No se pudieron cargar las observaciones de Supabase.", color=RED)
+            )
+            page.update()
+            return
+        try:
+            scenarios = compare_recency_scenarios(records)
+            for name, result in scenarios.items():
+                label = "Ponderación actual" if name == "actual" else f"Peso reciente · vida media {name.replace('_dias', '')} días"
+                lines = [
+                    _section_heading(label),
+                    _metric_row("Eventos evaluados", str(result["evaluated_events"])),
+                    _metric_row("Error medio bolsa (MAE)", "N/D" if result["pool_mae"] is None else f"{result['pool_mae']:,.0f}"),
+                    _metric_row(
+                        "Referencia · último evento del mismo juego (MAE)",
+                        "N/D" if result["last_same_game_pool_mae"] is None else f"{result['last_same_game_pool_mae']:,.0f}",
+                    ),
+                    _metric_row(
+                        "Referencia · mediana histórica del juego (MAE)",
+                        "N/D" if result["historical_same_game_median_pool_mae"] is None else f"{result['historical_same_game_median_pool_mae']:,.0f}",
+                    ),
+                ]
+                for position in TARGET_POSITIONS:
+                    mae = result["victory_mae_by_position"][position]
+                    samples = result["victory_sample_count_by_position"][position]
+                    baseline_mae = result["historical_same_position_victory_mae"][position]
+                    detail = "N/D" if mae is None else f"{mae:.1f} victorias"
+                    if baseline_mae is not None:
+                        detail += f" · referencia {baseline_mae:.1f}"
+                    lines.append(
+                        _metric_row(
+                            f"Error victorias · puesto {position} (n={samples})",
+                            detail,
+                        )
+                    )
+                model_eval_feedback.controls.append(_panel(ft.Column(lines, spacing=5)))
+            model_eval_feedback.controls.append(
+                ft.Text(
+                    "Backtest cronológico por evento; no cambia el modelo activo. Con pocas fechas, compara como señal inicial y no como prueba definitiva.",
+                    size=12,
+                    color=AMBER,
+                )
+            )
+        except (ValueError, KeyError) as exc:
+            model_eval_feedback.controls.append(ft.Text(f"No se pudo evaluar el modelo: {exc}", color=RED))
+        page.update()
+
     def review_action(item: dict, approve: bool, note_field: ft.TextField) -> Callable[[ft.Event[ft.Button]], object]:
         async def handler(e: ft.Event[ft.Button]) -> None:
             if not session or session.get("is_admin") != "true":
@@ -1659,6 +2271,14 @@ def main(page: ft.Page) -> None:
         identity = item.get("username") or "Usuario"
         position = item.get("final_position")
         rank_label = f"Puesto {position}" if position is not None else "Sin puesto indicado"
+        if item.get("event_format") == "saturday_global":
+            approval_detail = "Se guardará para el historial y el cálculo de AB; este formato aún no se predice."
+        elif position is not None and (int(position) < 4 or int(position) > 1500):
+            approval_detail = "Se guardará en el historial personal; no se usa en predicciones."
+        elif item.get("event_ready"):
+            approval_detail = "Se incorporará a las predicciones al aprobarlo."
+        else:
+            approval_detail = "Se puede aprobar ahora; se incorporará al modelo cuando estén cargados los datos del evento."
         return _panel(
             ft.Column(
                 controls=[
@@ -1666,13 +2286,7 @@ def main(page: ft.Page) -> None:
                     ft.Text(f"{rank_label} · {item['victories']} victorias · "
                             f"{item.get('losses') if item.get('losses') is not None else 'derrotas N/D'} derrotas", size=13, color=MUTED),
                     ft.Text(
-                        (
-                            "Se guardará en el historial personal; no se usa en predicciones."
-                            if position is not None and (int(position) < 4 or int(position) > 1500)
-                            else "Se usará en predicciones al aprobarlo."
-                            if item.get("event_ready")
-                            else "Se puede aprobar ahora; se incorporará al modelo cuando el evento tenga bolsa y premios completos."
-                        ),
+                        approval_detail,
                         size=12,
                         color=TEAL if item.get("event_ready") else AMBER,
                     ),
@@ -1703,8 +2317,10 @@ def main(page: ft.Page) -> None:
         controls=[
             _section_heading("Administración"),
             admin_feedback,
-            _section_heading("Datos del evento", "La asignación por tramo es el total de monedas de todos los jugadores de ese rango."),
+            _section_heading("Datos del evento", "Cada premio por puesto o tramo corresponde a cada jugador; la bolsa total es el acumulado del evento."),
+            admin_format_field,
             ft.Row(controls=[admin_game_field, ft.Column(controls=[ft.Text("Fecha del evento", size=12, color=MUTED), admin_event_date_button], spacing=2)], spacing=10, vertical_alignment=ft.CrossAxisAlignment.END),
+            admin_event_start_field,
             admin_total_coins_field,
             _section_heading("Premios individuales · Top 1–3"),
             *[admin_top_award_fields[position] for position in (1, 2, 3)],
@@ -1714,6 +2330,14 @@ def main(page: ft.Page) -> None:
             _section_heading("Añadir observación anónima"),
             ft.Row(controls=[admin_observation_position, admin_observation_wins], spacing=10),
             ft.Button("Añadir observación", icon=ft.Icons.ADD, on_click=add_admin_observation),
+            _section_heading("Revisión del modelo"),
+            ft.Text(
+                "Compara el método actual con pesos temporales alternativos usando solo eventos anteriores a cada predicción.",
+                size=12,
+                color=MUTED,
+            ),
+            ft.Button("Evaluar ponderación reciente", icon=ft.Icons.INSIGHTS, on_click=evaluate_model_weights),
+            model_eval_feedback,
             ft.Row(
                 controls=[
                     _section_heading("Resultados de usuarios"),
@@ -1742,7 +2366,7 @@ def main(page: ft.Page) -> None:
     )
 
     nav_buttons: list[ft.Button] = []
-    app_views = [income_view, minigame_view, account_view, results_view, admin_view]
+    app_views = [income_view, minigame_view, account_view, results_view, ranking_view, admin_view]
 
     def select_view(index: int) -> Callable[[ft.Event[ft.Button]], None]:
         def handler(e: ft.Event[ft.Button]) -> None:
@@ -1756,7 +2380,12 @@ def main(page: ft.Page) -> None:
             page.update()
             if index == 3 and session:
                 page.run_task(refresh_game_history)
-            if index == 4 and session.get("is_admin") == "true":
+            if index == 2 and session and coins_panel.visible:
+                page.run_task(refresh_coin_summary)
+            if index == 4 and session:
+                page.run_task(load_ranking)
+                start_ranking_refresh()
+            if index == 5 and session.get("is_admin") == "true":
                 page.run_task(reload_pending_results)
                 page.run_task(reload_support_tickets)
 
@@ -1793,19 +2422,27 @@ def main(page: ft.Page) -> None:
                 expand=True,
             ),
             ft.Button(
+                "Ranking",
+                icon=ft.Icons.LEADERBOARD,
+                style=ft.ButtonStyle(bgcolor="transparent", color=INK),
+                on_click=select_view(4),
+                expand=True,
+            ),
+            ft.Button(
                 "Admin",
                 icon=ft.Icons.ADMIN_PANEL_SETTINGS,
                 style=ft.ButtonStyle(bgcolor="transparent", color=INK),
-                on_click=select_view(4),
+                on_click=select_view(5),
                 expand=True,
                 visible=False,
             ),
         ]
     )
-    admin_nav_button = nav_buttons[4]
+    admin_nav_button = nav_buttons[5]
     minigame_view.visible = False
     account_view.visible = False
     results_view.visible = False
+    ranking_view.visible = False
     admin_view.visible = False
 
     login_landing_button = ft.Button(
@@ -1924,7 +2561,8 @@ def main(page: ft.Page) -> None:
                             controls=[
                                 ft.Row(controls=nav_buttons[:2], spacing=8),
                                 ft.Row(controls=nav_buttons[2:4], spacing=8),
-                                ft.Row(controls=nav_buttons[4:], spacing=8),
+                                ft.Row(controls=nav_buttons[4:6], spacing=8),
+                                ft.Row(controls=nav_buttons[6:], spacing=8),
                             ],
                             spacing=4,
                         ),

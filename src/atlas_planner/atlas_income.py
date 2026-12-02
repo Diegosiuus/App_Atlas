@@ -337,3 +337,86 @@ def recommend_purchase_strategy(
             "la rareza real de las parcelas nuevas puede cambiar el resultado."
         ),
     }
+
+
+def optimize_purchase_plan(
+    parcel_counts: Mapping[str, int],
+    badge_count: int,
+    budget_ab: int,
+    period_days: float,
+    normal_boost_hours_per_day: float,
+    srb_boost_hours_per_month: float,
+    probabilities: Mapping[str, float] = RARITY_PROBABILITIES,
+) -> dict[str, float | int | dict[str, float | int]]:
+    """Choose parcel/badge quantities maximizing estimated gross rent under an AB budget.
+
+    The user-entered budget is only used for this calculation. Newly bought parcels
+    use the configured average rarity distribution. We evaluate the end-state
+    monthly income and do not estimate how long saving the AB will take.
+    """
+    counts = _validate_parcels(parcel_counts)
+    if not isinstance(badge_count, int) or badge_count < 0:
+        raise ValueError("badge_count must be a non-negative integer")
+    if not isinstance(budget_ab, int) or budget_ab < 0:
+        raise ValueError("budget_ab must be a non-negative integer")
+
+    current_total = sum(counts.values())
+    current_rate = _parcel_rent_per_second(counts)
+    average_rate = average_parcel_rent_per_second(probabilities)
+    before = _income_from_rate(
+        current_rate, current_total, badge_count, period_days,
+        normal_boost_hours_per_day, srb_boost_hours_per_month,
+    )
+    best: tuple[float, int, int, int, dict[str, float | int]] = (
+        float(before["gross_usd"]), 0, 0, 0, before
+    )
+    maximum_badges = budget_ab // 200
+
+    for added_badges in range(maximum_badges + 1):
+        remaining = budget_ab - added_badges * 200
+        max_parcels = remaining // 100
+        # Within each boost tier, parcel income is linear and increasing. The
+        # optimum is therefore at that tier's highest affordable parcel count.
+        parcel_candidates = {0, max_parcels}
+        for minimum, maximum, _multiplier in SPAIN_BOOST_TIERS:
+            upper = maximum if maximum is not None else current_total + max_parcels
+            candidate_total = min(upper, current_total + max_parcels)
+            if candidate_total >= current_total and candidate_total >= minimum:
+                parcel_candidates.add(candidate_total - current_total)
+            if current_total < minimum <= current_total + max_parcels:
+                parcel_candidates.add(minimum - current_total)
+
+        for added_parcels in parcel_candidates:
+            if added_parcels < 0 or added_parcels > max_parcels:
+                continue
+            cost = added_badges * 200 + added_parcels * 100
+            after = _income_from_rate(
+                current_rate + added_parcels * average_rate,
+                current_total + added_parcels,
+                badge_count + added_badges,
+                period_days,
+                normal_boost_hours_per_day,
+                srb_boost_hours_per_month,
+            )
+            gross = float(after["gross_usd"])
+            if gross > best[0] + 1e-12 or (
+                abs(gross - best[0]) <= 1e-12 and cost < best[1]
+            ):
+                best = (gross, cost, added_parcels, added_badges, after)
+
+    best_gross, cost, added_parcels, added_badges, after = best
+    delta = best_gross - float(before["gross_usd"])
+    return {
+        "before": before,
+        "after": after,
+        "additional_parcels": added_parcels,
+        "additional_badges": added_badges,
+        "cost_ab": cost,
+        "remaining_ab": budget_ab - cost,
+        "delta_usd": delta,
+        "delta_percent": (
+            delta / float(before["gross_usd"]) * 100
+            if float(before["gross_usd"]) > 0 else 0.0
+        ),
+        "rarity_assumption": dict(probabilities),
+    }
