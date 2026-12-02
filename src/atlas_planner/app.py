@@ -8,7 +8,6 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
-from zoneinfo import ZoneInfo
 
 import flet as ft
 
@@ -70,8 +69,6 @@ def _money(value: float | int) -> str:
 def _picker_selected_date(event_value: object, control_value: object) -> date | None:
     for value in (event_value, control_value):
         if isinstance(value, datetime):
-            if value.tzinfo is not None:
-                value = value.astimezone(ZoneInfo("Europe/Madrid"))
             return value.date()
         if isinstance(value, date):
             return value
@@ -83,8 +80,6 @@ def _picker_selected_date(event_value: object, control_value: object) -> date | 
                     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 except ValueError:
                     continue
-                if parsed.tzinfo is not None:
-                    parsed = parsed.astimezone(ZoneInfo("Europe/Madrid"))
                 return parsed.date()
     return None
 
@@ -1252,17 +1247,14 @@ def main(page: ft.Page) -> None:
             ab_spent = int(result_ab_spent_field.value or "0")
             if ab_spent and losses is None:
                 raise ValueError("Indica las derrotas para registrar AB gastados.")
-            minimum_spend_by_losses = {8: 10, 9: 35, 10: 85}
-            required_spend = max(
-                (amount for threshold, amount in minimum_spend_by_losses.items()
-                 if losses is not None and losses >= threshold),
-                default=0,
+            expected_ab_spent = (
+                0 if losses is None or losses <= 7
+                else {8: 10, 9: 35, 10: 85}[int(losses)]
             )
-            minimum_losses_by_spend = {10: 7, 35: 8, 85: 9}
-            required_losses = minimum_losses_by_spend.get(ab_spent, 0)
-            if ab_spent < required_spend or (ab_spent and losses < required_losses):
+            if ab_spent != expected_ab_spent:
                 raise ValueError(
-                    "Derrotas y AB gastados no coinciden con las continuaciones del torneo."
+                    "AB gastados no coincide con las derrotas: 0–7 = 0 AB, "
+                    "8 = 10 AB, 9 = 35 AB y 10 = 85 AB."
                 )
             position_payload = _build_player_position_payload(result_position_field.value or "")
             position = position_payload["final_position"]
@@ -1360,8 +1352,8 @@ def main(page: ft.Page) -> None:
                         controls=[
                             ft.Text("Ingreso bruto mensual estimado", size=13, color=MUTED),
                             ft.Text(_money(income["gross_usd"]), size=30, weight=ft.FontWeight.BOLD, color=TEAL),
-                            ft.Text(f"Promedio diario mensual (SRB prorrateado): {_money(daily_income['gross_usd'])}", size=14, color=INK),
-                            ft.Text(f"Día normal, sin SRB: {_money(normal_day_income['gross_usd'])}", size=14, color=INK),
+                            ft.Text(f"Promedio diario bruto (SRB prorrateado): {_money(daily_income['gross_usd'])}", size=14, color=INK),
+                            ft.Text(f"Día normal bruto, sin SRB: {_money(normal_day_income['gross_usd'])}", size=14, color=INK),
                             ft.Text(
                                 "El día normal usa solo tu boost habitual; las horas sin boost cuentan como x1.",
                                 size=12,
@@ -1380,12 +1372,12 @@ def main(page: ft.Page) -> None:
             income_feedback.controls.append(
                 ft.Column(
                     controls=[
-                        _section_heading("Desglose bruto"),
+                        _section_heading("Desglose del ingreso bruto"),
                         _metric_row("Boost normal", _money(income["normal_boost_usd"])),
                         _metric_row("SRB x50", _money(income["srb_usd"])),
                         _metric_row("Horas sin boost · x1", _money(income["unboosted_usd"])),
                         ft.Text(
-                            f"Supuesto: {income['srb_active_hours']:.1f} h de SRB activas al mes; las no activas dentro de la ventana SRB se cuentan a x1.",
+                            f"NOTA: {income['srb_active_hours']:.1f} h de SRB activas al mes; las no activas dentro de la ventana SRB se cuentan a x1.",
                             size=12,
                             color=MUTED,
                         ),
@@ -1424,11 +1416,11 @@ def main(page: ft.Page) -> None:
                         ft.Column(
                             controls=[
                                 _section_heading(f"Con {int(additions)} parcelas más"),
-                                _metric_row("Nuevo ingreso mensual", _money(purchase["after_purchase"]["gross_usd"])),
+                                _metric_row("Nuevo ingreso mensual bruto", _money(purchase["after_purchase"]["gross_usd"])),
                                 _metric_row("Variación", f"+{_money(purchase['delta_usd'])} ({purchase['delta_percent']:.1f}%)"),
-                                _metric_row("Nuevo promedio diario mensual", _money(daily_purchase["after_purchase"]["gross_usd"])),
-                                _metric_row("Nuevo día normal, sin SRB", _money(normal_day_purchase["after_purchase"]["gross_usd"])),
-                                _metric_row("Variación en día normal", f"+{_money(normal_day_purchase['delta_usd'])}"),
+                                _metric_row("Nuevo promedio diario bruto", _money(daily_purchase["after_purchase"]["gross_usd"])),
+                                _metric_row("Nuevo día normal bruto, sin SRB", _money(normal_day_purchase["after_purchase"]["gross_usd"])),
+                                _metric_row("Variación bruta en día normal", f"+{_money(normal_day_purchase['delta_usd'])}"),
                                 ft.Text("Parcelas nuevas estimadas con rareza promedio.", size=12, color=MUTED),
                             ],
                             spacing=8,
@@ -1482,6 +1474,14 @@ def main(page: ft.Page) -> None:
                     float(normal_hours),
                     float(srb_hours),
                 )
+                normal_day_plan = optimize_purchase_plan(
+                    parcel_counts,
+                    int(badges),
+                    int(budget),
+                    1,
+                    float(normal_hours),
+                    0,
+                )
                 purchases = []
                 if plan["additional_parcels"]:
                     purchases.append(f"{plan['additional_parcels']} parcelas")
@@ -1498,12 +1498,15 @@ def main(page: ft.Page) -> None:
                                 ft.Text(f"Opción estimada: {purchase_label}.", color=INK),
                                 _metric_row("AB invertidos", f"{plan['cost_ab']} AB"),
                                 _metric_row("AB restantes", f"{plan['remaining_ab']} AB"),
-                                _metric_row("Ingreso mensual actual", _money(before["gross_usd"])),
-                                _metric_row("Ingreso mensual estimado", _money(after["gross_usd"])),
-                                _metric_row("Variación estimada", f"+{_money(plan['delta_usd'])} ({plan['delta_percent']:.1f}%)"),
-                                _metric_row("Ingreso diario estimado", _money(daily_plan["after"]["gross_usd"])),
+                                _metric_row("Ingreso bruto mensual actual", _money(before["gross_usd"])),
+                                _metric_row("Ingreso bruto mensual estimado", _money(after["gross_usd"])),
+                                _metric_row("Variación bruta mensual", f"+{_money(plan['delta_usd'])} ({plan['delta_percent']:.1f}%)"),
+                                _metric_row("Promedio diario bruto", _money(daily_plan["after"]["gross_usd"])),
+                                _metric_row("Ingreso actual en día normal bruto", _money(normal_day_plan["before"]["gross_usd"])),
+                                _metric_row("Ingreso estimado en día normal bruto", _money(normal_day_plan["after"]["gross_usd"])),
+                                _metric_row("Variación bruta en día normal", f"+{_money(normal_day_plan['delta_usd'])}"),
                                 ft.Text(
-                                    "Estimación de ingreso bruto estable; usa rareza promedio para las parcelas nuevas. No estima el tiempo de ahorro.",
+                                    "Estimación de ingreso estable; usa rareza promedio para las parcelas nuevas. No estima el tiempo de ahorro.",
                                     size=12,
                                     color=MUTED,
                                 ),
