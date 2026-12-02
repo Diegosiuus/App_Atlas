@@ -15,9 +15,9 @@ from typing import Iterable, Sequence
 
 
 TARGET_POSITIONS = (25, 50, 100, 500, 1500)
-ARCHIVED_GAMES = frozenset({"Racer(V)", "Fishing(V)", "Golf (V)"})
+ARCHIVED_GAMES = frozenset({"Racer(V)", "Fishing(V)"})
 ACTIVE_GAMES = frozenset(
-    {"Racer", "Fishing", "Golf", "Warship", "Bowling"}
+    {"Racer", "Fishing", "Golf", "Golf (V)", "Warship", "Bowling"}
 )
 SPECIAL_GAMES = frozenset({"Racer", "Fishing", "Golf", "Golf (V)", "Warship", "Bowling", "Fishing(V)", "Racer(V)"})
 REGULAR_GAMES = ACTIVE_GAMES | {"Golf (V)"}

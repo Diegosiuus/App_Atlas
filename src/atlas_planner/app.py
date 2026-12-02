@@ -8,6 +8,7 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 import flet as ft
 
@@ -69,6 +70,8 @@ def _money(value: float | int) -> str:
 def _picker_selected_date(event_value: object, control_value: object) -> date | None:
     for value in (event_value, control_value):
         if isinstance(value, datetime):
+            if value.tzinfo is not None:
+                value = value.astimezone(ZoneInfo("Europe/Madrid"))
             return value.date()
         if isinstance(value, date):
             return value
@@ -76,7 +79,13 @@ def _picker_selected_date(event_value: object, control_value: object) -> date | 
             try:
                 return date.fromisoformat(value[:10])
             except ValueError:
-                continue
+                try:
+                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(ZoneInfo("Europe/Madrid"))
+                return parsed.date()
     return None
 
 
@@ -674,7 +683,8 @@ def main(page: ft.Page) -> None:
         selected = _picker_selected_date(e.data, e.control.value)
         if selected is None:
             return
-        game = (result_game_field if for_result else game_field).value or "Racer"
+        selected_game_field = result_game_field if for_result else game_field
+        game = selected_game_field.value or "Racer"
         feedback = result_date_feedback if for_result else prediction_date_feedback
         try:
             if for_result and selected > date.today():
@@ -689,11 +699,10 @@ def main(page: ft.Page) -> None:
             feedback.value = str(exc)
             page.update()
             return
-        feedback.value = (
-            "" if game == expected_game
-            else f"Esta fecha corresponde a {expected_game}, no a {game}."
-        )
-        feedback.color = RED if game != expected_game else MUTED
+        if not (for_result and result_format_field.value == "saturday_global"):
+            selected_game_field.value = expected_game
+        feedback.value = ""
+        feedback.color = MUTED
         if for_result:
             result_event_date = selected
             result_date_field.content = selected.strftime("%d/%m/%Y")
@@ -1338,15 +1347,23 @@ def main(page: ft.Page) -> None:
                 float(normal_hours),
                 float(srb_hours),
             )
+            normal_day_income = calculate_income(
+                parcel_counts,
+                int(badges),
+                1,
+                float(normal_hours),
+                0,
+            )
             income_feedback.controls.append(
                 _panel(
                     ft.Column(
                         controls=[
                             ft.Text("Ingreso bruto mensual estimado", size=13, color=MUTED),
                             ft.Text(_money(income["gross_usd"]), size=30, weight=ft.FontWeight.BOLD, color=TEAL),
-                            ft.Text(f"Ingreso diario estimado: {_money(daily_income['gross_usd'])}", size=14, color=INK),
+                            ft.Text(f"Promedio diario mensual (SRB prorrateado): {_money(daily_income['gross_usd'])}", size=14, color=INK),
+                            ft.Text(f"Día normal, sin SRB: {_money(normal_day_income['gross_usd'])}", size=14, color=INK),
                             ft.Text(
-                                "Promedio diario; las horas SRB del mes se prorratean entre los días.",
+                                "El día normal usa solo tu boost habitual; las horas sin boost cuentan como x1.",
                                 size=12,
                                 color=MUTED,
                             ),
@@ -1394,6 +1411,14 @@ def main(page: ft.Page) -> None:
                     float(normal_hours),
                     float(srb_hours),
                 )
+                normal_day_purchase = simulate_purchase(
+                    parcel_counts,
+                    int(additions),
+                    int(badges),
+                    1,
+                    float(normal_hours),
+                    0,
+                )
                 income_feedback.controls.append(
                     _panel(
                         ft.Column(
@@ -1401,8 +1426,9 @@ def main(page: ft.Page) -> None:
                                 _section_heading(f"Con {int(additions)} parcelas más"),
                                 _metric_row("Nuevo ingreso mensual", _money(purchase["after_purchase"]["gross_usd"])),
                                 _metric_row("Variación", f"+{_money(purchase['delta_usd'])} ({purchase['delta_percent']:.1f}%)"),
-                                _metric_row("Nuevo ingreso diario", _money(daily_purchase["after_purchase"]["gross_usd"])),
-                                _metric_row("Variación diaria", f"+{_money(daily_purchase['delta_usd'])}"),
+                                _metric_row("Nuevo promedio diario mensual", _money(daily_purchase["after_purchase"]["gross_usd"])),
+                                _metric_row("Nuevo día normal, sin SRB", _money(normal_day_purchase["after_purchase"]["gross_usd"])),
+                                _metric_row("Variación en día normal", f"+{_money(normal_day_purchase['delta_usd'])}"),
                                 ft.Text("Parcelas nuevas estimadas con rareza promedio.", size=12, color=MUTED),
                             ],
                             spacing=8,
