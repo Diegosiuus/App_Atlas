@@ -6,8 +6,8 @@ Run migrations `0001_initial_schema.sql`, `0002_player_game_results.sql`,
 `0007_fix_admin_result_rejection.sql`, `0008_enforce_tournament_rotation.sql`,
 `0009_top_three_individual_awards.sql`, `0010_store_top_three_without_training.sql`,
 `0011_player_history_and_training_scope.sql`, `0012_support_feedback.sql`, and
-finally `0013_rewards_saturday_events_and_golf_v.sql`, in that order in the
-Supabase SQL Editor.
+`0013_rewards_saturday_events_and_golf_v.sql`, followed by
+`0014_exact_ab_spend_by_losses.sql`, in that order in the Supabase SQL Editor.
 Migration 0004 preserves existing results,
 archives legacy events (while recognizing eligible 12-hour regular events),
 and adds experimental fields without deleting the old play-time column.
@@ -43,8 +43,9 @@ adds manually scheduled Saturday global tournaments, preserves their local
 Europe/Madrid start time, renames regular Golf history through 3 December 2026
 to Golf (V), and reserves the new Golf rotation from 13 December 2026 onward.
 Saturday tournaments are kept for history and rewards; they are excluded from
-the regular 12-hour prediction model. The same migration validates the
-relationship between recorded defeats and paid continuations.
+the regular 12-hour prediction model. Migration 0013 adds initial checks for defeat counts and paid continuations.
+Migration 0014 backfills historical AB costs and enforces the exact mapping from
+final defeats to 0, 10, 35, or 85 AB.
 
 After you have signed up and confirmed your own account, grant that account
 administrator access from the SQL Editor. Replace the email with the exact
@@ -77,16 +78,9 @@ A user's result stays private and pending until approved; only eligible results
 from regular 12-hour tournaments at positions 4 through 1500 are copied to the
 anonymous model table.
 
-To enable email alerts for support reports, verify a sender domain with Resend,
-then link the Supabase CLI to this project and configure the function secrets:
-
-```powershell
-supabase link --project-ref YOUR_PROJECT_REF
-supabase secrets set RESEND_API_KEY=re_your_key SUPPORT_INBOX_EMAIL=you@example.com SUPPORT_FROM_EMAIL="Atlas Earth Calc <reports@your-verified-domain.com>"
-supabase functions deploy notify-support-ticket
-```
-
-The Resend key, inbox address, and sender address belong only in Supabase Edge
-Function secrets. Never put the service-role key or Resend key in `.env`, the
-public app configuration, or GitHub. Reports remain stored and visible in Admin
-even while email delivery is not configured or temporarily unavailable.
+Email alerts for support reports are currently **disabled by product decision**.
+The app saves reports in Supabase and makes them available in Admin; it does not
+invoke the notification function. Revisit Resend only after explicitly deciding
+to reactivate email, verifying a sender domain, and testing the complete flow.
+If reactivated, keep the Resend key and sender configuration in Supabase Edge
+Function secrets; never put them in `.env`, the public app configuration, or GitHub.

@@ -33,7 +33,7 @@ El workflow `.github/workflows/deploy-pages.yml` compila la PWA y la publica en 
 Antes de permitir registros en producción:
 
 1. En Supabase, configura **Authentication > URL Configuration > Site URL** con la URL de Pages y añade esa misma dirección a **Redirect URLs**.
-2. Comprueba que las migraciones `0001`-`0003` están aplicadas y que las políticas RLS/RPC de administrador son las esperadas.
+2. Comprueba que todas las migraciones de `supabase/migrations` están aplicadas en orden (actualmente `0001`-`0014`) y que las políticas RLS/RPC de administrador son las esperadas.
 3. Ejecuta el workflow y verifica registro, confirmación por correo, inicio/cierre de sesión tras recargar, perfil, resultados y acceso administrativo desde HTTPS.
 4. Importa desde la cuenta administradora las observaciones anónimas aprobadas. El archivo local `data/private/registro_juegos.txt` no se publica ni forma parte del entrenamiento del navegador.
 
