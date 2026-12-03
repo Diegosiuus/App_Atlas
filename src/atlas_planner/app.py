@@ -609,6 +609,8 @@ def main(page: ft.Page) -> None:
     result_wins_field = _number_field("Victorias")
     result_position_field = _number_field("Puesto final", "")
     result_losses_field = _number_field("Derrotas (0–10)", "")
+    result_played_minutes_field = _number_field("Tiempo jugado (min, máximo 120)", "")
+    result_played_minutes_field.visible = False
     result_ab_spent_field = ft.Dropdown(
         label="AB gastados",
         value="0",
@@ -619,6 +621,9 @@ def main(page: ft.Page) -> None:
             ft.DropdownOption(key="85", text="10 AB + 25 AB + 50 AB (85 en total)"),
         ],
         expand=True,
+    )
+    result_regular_details_row = ft.Row(
+        controls=[result_losses_field, result_ab_spent_field], spacing=10
     )
     result_phase_field = ft.Dropdown(
         label="Franja principal (opcional)",
@@ -894,7 +899,13 @@ def main(page: ft.Page) -> None:
     def result_format_changed(e: ft.Event[ft.Dropdown]) -> None:
         regular = result_format_field.value == "regular_tournament"
         result_phase_field.visible = regular
-        if not regular:
+        result_regular_details_row.visible = regular
+        result_played_minutes_field.visible = not regular
+        if regular:
+            result_played_minutes_field.value = ""
+        else:
+            result_losses_field.value = ""
+            result_ab_spent_field.value = "0"
             result_phase_field.value = None
         preferred_game = None
         if regular:
@@ -1364,6 +1375,12 @@ def main(page: ft.Page) -> None:
             )
             local_start = record.get("event_start_local")
             time_note = f" · {str(local_start)[11:16]}" if local_start else ""
+            played_minutes = record.get("played_minutes")
+            duration_note = (
+                f" · {played_minutes} min"
+                if record.get("event_format") == "saturday_global" and played_minutes is not None
+                else ""
+            )
             result_history.controls.append(
                 ft.Row(
                     controls=[
@@ -1373,7 +1390,7 @@ def main(page: ft.Page) -> None:
                             expand=True,
                         ),
                         ft.Text(
-                            f"{record['victories']} victorias{position}{net_note}",
+                            f"{record['victories']} victorias{position}{duration_note}{net_note}",
                             color=MUTED,
                             size=12,
                         ),
@@ -1447,22 +1464,35 @@ def main(page: ft.Page) -> None:
             if not (result_wins_field.value or "").strip():
                 raise ValueError("Indica cuántas victorias conseguiste.")
             victories = _parse_number(result_wins_field.value or "", "Victorias", integer=True)
-            raw_losses = (result_losses_field.value or "").strip()
-            losses = _parse_number(raw_losses, "Derrotas", integer=True) if raw_losses else None
-            if losses is not None and not 0 <= losses <= 10:
-                raise ValueError("Las derrotas deben estar entre 0 y 10.")
-            ab_spent = int(result_ab_spent_field.value or "0")
-            if ab_spent and losses is None:
-                raise ValueError("Indica las derrotas para registrar AB gastados.")
-            expected_ab_spent = (
-                0 if losses is None or losses <= 7
-                else {8: 10, 9: 35, 10: 85}[int(losses)]
-            )
-            if ab_spent != expected_ab_spent:
-                raise ValueError(
-                    "AB gastados no coincide con las derrotas: 0–7 = 0 AB, "
-                    "8 = 10 AB, 9 = 35 AB y 10 = 85 AB."
+            if result_format_field.value == "saturday_global":
+                raw_minutes = (result_played_minutes_field.value or "").strip()
+                if not raw_minutes:
+                    raise ValueError("Indica los minutos jugados en el torneo mundial.")
+                played_minutes = _parse_number(raw_minutes, "Minutos jugados", integer=True)
+                if not 1 <= played_minutes <= 120:
+                    raise ValueError("El tiempo jugado debe estar entre 1 y 120 minutos.")
+                losses = None
+                ab_spent = 0
+                activity_phase = None
+            else:
+                played_minutes = None
+                raw_losses = (result_losses_field.value or "").strip()
+                losses = _parse_number(raw_losses, "Derrotas", integer=True) if raw_losses else None
+                if losses is not None and not 0 <= losses <= 10:
+                    raise ValueError("Las derrotas deben estar entre 0 y 10.")
+                ab_spent = int(result_ab_spent_field.value or "0")
+                if ab_spent and losses is None:
+                    raise ValueError("Indica las derrotas para registrar AB gastados.")
+                expected_ab_spent = (
+                    0 if losses is None or losses <= 7
+                    else {8: 10, 9: 35, 10: 85}[int(losses)]
                 )
+                if ab_spent != expected_ab_spent:
+                    raise ValueError(
+                        "AB gastados no coincide con las derrotas: 0–7 = 0 AB, "
+                        "8 = 10 AB, 9 = 35 AB y 10 = 85 AB."
+                    )
+                activity_phase = result_phase_field.value or None
             position_payload = _build_player_position_payload(result_position_field.value or "")
             position = position_payload["final_position"]
             record = {
@@ -1472,7 +1502,8 @@ def main(page: ft.Page) -> None:
                 "victories": victories,
                 **position_payload,
                 "losses": losses,
-                "activity_phase": result_phase_field.value or None,
+                "played_minutes": played_minutes,
+                "activity_phase": activity_phase,
                 "ab_spent": ab_spent,
                 "event_id": event_id,
             }
@@ -1491,6 +1522,7 @@ def main(page: ft.Page) -> None:
             result_wins_field.value = ""
             result_position_field.value = ""
             result_losses_field.value = ""
+            result_played_minutes_field.value = ""
             result_ab_spent_field.value = "0"
             result_phase_field.value = None
             result_feedback.value = (
@@ -2171,7 +2203,8 @@ def main(page: ft.Page) -> None:
             ),
             result_date_feedback,
             ft.Row(controls=[result_wins_field, result_position_field], spacing=10),
-            ft.Row(controls=[result_losses_field, result_ab_spent_field], spacing=10),
+            result_regular_details_row,
+            result_played_minutes_field,
             result_phase_field,
             save_game_result_button,
             _section_heading("Mis partidas"),

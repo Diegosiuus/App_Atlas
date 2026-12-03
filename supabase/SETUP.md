@@ -8,7 +8,7 @@ Run migrations `0001_initial_schema.sql`, `0002_player_game_results.sql`,
 `0011_player_history_and_training_scope.sql`, `0012_support_feedback.sql`, and
 `0013_rewards_saturday_events_and_golf_v.sql`, followed by
 `0014_exact_ab_spend_by_losses.sql` and
-`0015_anonymous_ranking_display.sql`, in that order in the Supabase SQL Editor.
+`0015_anonymous_ranking_display.sql`, and `0016_saturday_player_minutes.sql`, in that order in the Supabase SQL Editor.
 Migration 0004 preserves existing results,
 archives legacy events (while recognizing eligible 12-hour regular events),
 and adds experimental fields without deleting the old play-time column.
@@ -51,6 +51,10 @@ Migration 0015 separates consent to participate in the public ranking from
 consent to display the username. Existing participants default to anonymous;
 their parcel and monthly net AB figures remain visible only if they have opted
 into the ranking.
+Migration 0016 records Saturday tournament results with victories, final
+position, and played minutes (1–120). It does not collect losses, AB spent, or
+activity phase for those events. Minutes remain in private history for possible
+future models and do not affect current predictions.
 
 After you have signed up and confirmed your own account, grant that account
 administrator access from the SQL Editor. Replace the email with the exact
