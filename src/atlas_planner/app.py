@@ -249,7 +249,12 @@ def _build_admin_event_payload_v2(
     event_start_local: str,
 ) -> dict:
     if event_format == "regular_tournament":
-        return _build_admin_event_payload(game, event_date, total_coins, top_awards, tier_values)
+        payload = _build_admin_event_payload(
+            game, event_date, total_coins, top_awards, tier_values
+        )
+        payload["event_format"] = "regular_tournament"
+        payload["event_start_local"] = None
+        return payload
     if event_format != "saturday_global" or event_date.weekday() != 5:
         raise ValueError("El torneo mundial debe estar asociado a un sábado.")
     if game not in SATURDAY_GLOBAL_GAMES:
